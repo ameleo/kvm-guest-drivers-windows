@@ -4317,6 +4317,10 @@ BOOLEAN VioGpuAdapter::UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPoin
     DstBltInfo.Width = POINTER_SIZE;
     DstBltInfo.Height = POINTER_SIZE;
 
+    // The cursor resource is reused for every shape and the host shows all of it: clear it so that nothing
+    // from a previous, larger shape is left outside the new one, and upload it whole below.
+    RtlZeroMemory(DstBltInfo.pBits, (size_t)DstBltInfo.Pitch * POINTER_SIZE);
+
     if (pSetPointerShape->Flags.Color)
     {
         BLT_INFO SrcBltInfo;
@@ -4332,13 +4336,10 @@ BOOLEAN VioGpuAdapter::UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPoin
     }
     else if (pSetPointerShape->Flags.Monochrome)
     {
-        // The converters ignore the rotation and only fill Width x Height: clear the rest.
-        RtlZeroMemory(DstBltInfo.pBits, (size_t)DstBltInfo.Pitch * POINTER_SIZE);
         ConvertMonochromeToBgra(pSetPointerShape, (BYTE *)DstBltInfo.pBits, DstBltInfo.Pitch);
     }
     else if (pSetPointerShape->Flags.MaskedColor)
     {
-        RtlZeroMemory(DstBltInfo.pBits, (size_t)DstBltInfo.Pitch * POINTER_SIZE);
         ConvertMaskedColorToBgra(pSetPointerShape, (BYTE *)DstBltInfo.pBits, DstBltInfo.Pitch);
     }
     else
@@ -4350,8 +4351,8 @@ BOOLEAN VioGpuAdapter::UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPoin
 
     if (!NT_SUCCESS(m_Commands.TransferToHost2D(m_pCursorBuf->GetId(),
                                                 0,
-                                                pSetPointerShape->Width,
-                                                pSetPointerShape->Height,
+                                                POINTER_SIZE,
+                                                POINTER_SIZE,
                                                 0,
                                                 0)))
     {
