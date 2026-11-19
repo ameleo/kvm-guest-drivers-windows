@@ -2693,6 +2693,12 @@ NTSTATUS VioGpuAdapter::SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
         case PowerDeviceD2:
         case PowerDeviceD3:
             {
+                // The device forgets the cursor resource with the reset below. The next shape creates it again, and the
+                // next visible position shows it.
+                KeAcquireGuardedMutex(&m_CursorMutex);
+                DestroyCursor();
+                m_bCursorHidden = TRUE;
+                KeReleaseGuardedMutex(&m_CursorMutex);
                 CloseComponents();
                 DestroyFrameBufferObj(TRUE, FALSE);
                 VioGpuAdapterClose();
