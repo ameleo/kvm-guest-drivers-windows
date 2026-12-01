@@ -4349,12 +4349,9 @@ BOOLEAN VioGpuAdapter::UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPoin
         return FALSE;
     }
 
-    if (!NT_SUCCESS(m_Commands.TransferToHost2D(m_pCursorBuf->GetId(),
-                                                0,
-                                                POINTER_SIZE,
-                                                POINTER_SIZE,
-                                                0,
-                                                0)))
+    // UPDATE_CURSOR goes on the cursor queue, which is not ordered against the control queue: the device has to
+    // have the new image before it. Nothing is waiting on a late answer, so it needs no handler.
+    if (!NT_SUCCESS(m_Commands.TransferToHost2DAndWait(m_pCursorBuf->GetId(), POINTER_SIZE, POINTER_SIZE, NULL, NULL)))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s Failed to upload the cursor image\n", __FUNCTION__));
         return FALSE;
