@@ -39,7 +39,11 @@
 
 class VioGpuAdapter;
 struct VIOGPU3D_DEVICE;
+
+// For VIOGPU_BLOB_FLAG_BY_WINDOWS: the end of the shared memory, where Windows chooses the places.
+#define SHARED_SIZE_OF_WINDOWS 0x40000000ULL
 struct VIOGPU_MEMORY;
+class VioGpuAllocation;
 struct VIOGPU_OPEN_ALLOCATION;
 
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
@@ -81,6 +85,15 @@ class VioGpuHost3D : public VioGpuComponent
     {
         return m_SharedSize;
     }
+    // The part where the driver chooses the places; Windows has the rest.
+    ULONGLONG GetOwnSize(void) const
+    {
+        return m_SharedSize > 2 * SHARED_SIZE_OF_WINDOWS ? m_SharedSize - SHARED_SIZE_OF_WINDOWS : m_SharedSize;
+    }
+    // Windows has put the memory there, in its part, or taken it away (-1).
+    void MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset);
+    // Copies a part of such memory to or from the pages of the guest that stand for it while it is not there.
+    void Transfer(_Inout_ VioGpuAllocation *pAllocation, ULONGLONG Offset, ULONGLONG Size, BOOLEAN ToGuest);
     // The device keeps its state in D3, as No_Soft_Reset in its PCI power management capability says: what the host
     // has is still there after a sleep. Else going to D0 resets it.
     BOOLEAN KeepsStateInD3(void) const
@@ -147,6 +160,8 @@ class VioGpuHost3D : public VioGpuComponent
     void ReleaseOpen(_In_ CONST DXGKARGCB_RELEASEHANDLEDATA *pRelease);
     NTSTATUS Place(_Inout_ VIOGPU_MEMORY *pMemory);
     void Unplace(_Inout_ VIOGPU_MEMORY *pMemory);
+    void MoveToLocked(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset);
+    static MEMORY_CACHING_TYPE CacheOf(ULONG Info);
 
     struct CAPSET
     {

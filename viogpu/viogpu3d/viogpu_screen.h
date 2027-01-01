@@ -54,15 +54,13 @@ class VioGpuScreen : public VioGpuComponent
     // goes away while it is read. An address that Windows named as a primary stands for the surface that is there: when
     // the surface leaves it, the source forgets it, or it would show whatever Windows puts there next, and takes the
     // surface up again where Windows maps it back, unless it is destroyed.
-    void SetPages(_Inout_ VioGpuAllocation *pSurface,
-                  PHYSICAL_ADDRESS Address,
-                  _In_ PMDL pMdl,
-                  ULONG MdlOffset,
-                  SIZE_T PageCount);
+    void SetPages(_Inout_ VioGpuAllocation *pSurface, PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl);
     void ClearPages(_Inout_ VioGpuAllocation *pSurface, BOOLEAN Destroyed);
 
     // The address, in the segment, of the primary a source scans out from now on. At any IRQL.
     void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address);
+    // The same for a primary that Windows has not mapped yet: from when it does. At PASSIVE_LEVEL.
+    void SetSourcePrimary(UINT SourceId, _In_ CONST VioGpuAllocation *pPrimary);
     // To be shown whole again, a source or all (D3DDDI_ID_ALL). At any IRQL.
     void Refresh(UINT SourceId);
     // The pixels of the surface at this address changed in Rect. At DISPATCH_LEVEL or below.

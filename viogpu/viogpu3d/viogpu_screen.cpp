@@ -124,25 +124,43 @@ void VioGpuScreen::Close(void)
     KeReleaseGuardedMutex(&m_Mutex);
 }
 
-void VioGpuScreen::SetPages(_Inout_ VioGpuAllocation *pSurface,
-                            PHYSICAL_ADDRESS Address,
-                            _In_ PMDL pMdl,
-                            ULONG MdlOffset,
-                            SIZE_T PageCount)
+void VioGpuScreen::SetPages(_Inout_ VioGpuAllocation *pSurface, PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl)
 {
     PAGED_CODE();
 
     KeAcquireGuardedMutex(&m_Mutex);
+    if (pSurface->IsDestroyed())
+    {
+        // Since the paging buffer was built.
+        KeReleaseGuardedMutex(&m_Mutex);
+        if (pOwnMdl != NULL)
+        {
+            IoFreeMdl(pOwnMdl);
+        }
+        return;
+    }
     Leave(pSurface);
     RemoveEntryList(&pSurface->m_Entry);
-    pSurface->SetPages(Address, pMdl, MdlOffset, PageCount);
-    InsertTailList(&m_Surfaces, &pSurface->m_Entry);
+    pSurface->SetPages(Address, pOwnMdl);
+    if (m_Stopping)
+    {
+        // The engine, which stops later, ends what is queued: the surface may outlive the list.
+        InitializeListHead(&pSurface->m_Entry);
+    }
+    else
+    {
+        InsertTailList(&m_Surfaces, &pSurface->m_Entry);
+    }
     for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
     {
         if (m_pLeft[SourceId] == pSurface)
         {
             // Unless Windows named another one meanwhile.
-            InterlockedCompareExchange64(&m_Address[SourceId], Address.QuadPart, 0);
+            if (InterlockedCompareExchange64(&m_Address[SourceId], Address.QuadPart, 0) == 0)
+            {
+                InterlockedExchange64(&m_NamedAddress[SourceId], Address.QuadPart);
+                InterlockedOr(&m_Named, (LONG)(1UL << SourceId));
+            }
             m_pLeft[SourceId] = NULL;
         }
     }
@@ -173,7 +191,33 @@ void VioGpuScreen::ClearPages(_Inout_ VioGpuAllocation *pSurface, BOOLEAN Destro
     RemoveEntryList(&pSurface->m_Entry);
     InitializeListHead(&pSurface->m_Entry);
     pSurface->ClearPages();
+    if (Destroyed)
+    {
+        pSurface->SetDestroyed();
+    }
     KeReleaseGuardedMutex(&m_Mutex);
+}
+
+void VioGpuScreen::SetSourcePrimary(UINT SourceId, _In_ CONST VioGpuAllocation *pPrimary)
+{
+    PAGED_CODE();
+
+    if (SourceId >= MAX_VIEWS)
+    {
+        return;
+    }
+    KeAcquireGuardedMutex(&m_Mutex);
+    PHYSICAL_ADDRESS Address = pPrimary->GetAddress();
+    if (Address.QuadPart == 0)
+    {
+        InterlockedExchange64(&m_Address[SourceId], 0);
+        m_pLeft[SourceId] = pPrimary;
+    }
+    KeReleaseGuardedMutex(&m_Mutex);
+    if (Address.QuadPart != 0)
+    {
+        SetSourceAddress(SourceId, Address);
+    }
 }
 
 // A surface is about to leave its address, if it has one. Under the mutex.

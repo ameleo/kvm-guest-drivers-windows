@@ -43,6 +43,11 @@ struct VIOGPU3D_DEVICE;
 enum VIOGPU_COMMAND_TYPE
 {
     VIOGPU_COMMAND_COPY = 1,
+    // What a paging buffer asks for, a VIOGPU_MEMORY_COMMAND each.
+    VIOGPU_COMMAND_MAP = 2,       // the allocation has these pages, at Address of the aperture segment
+    VIOGPU_COMMAND_UNMAP = 3,     // it has none any more
+    VIOGPU_COMMAND_RESIDENCY = 4, // it is at Address of the segment of Windows, or nowhere (-1)
+    VIOGPU_COMMAND_TRANSFER = 5,  // Size bytes at Address in it go to its pages, or come from them
 };
 
 struct VIOGPU_COMMAND
@@ -65,13 +70,25 @@ struct VIOGPU_COPY_COMMAND
     RECT Rects[ANYSIZE_ARRAY];
 };
 
+// Runs in its turn: what was submitted before has ended, and nothing after has started. It holds a reference on the
+// allocation, and owns the MDL (VioGpuAllocation::DescribePages).
+struct VIOGPU_MEMORY_COMMAND
+{
+    VIOGPU_COMMAND Header;
+    VioGpuAllocation *pAllocation;
+    LONGLONG Address;
+    ULONGLONG Size;
+    PMDL pOwnMdl;
+    BOOLEAN ToGuest;
+};
+
 // The private data of a DMA buffer, a record for each call that wrote to it: a submission gives the address of the
 // private data, but not one of the buffer that the processor can use. A record is good for one submission.
 //
-// It holds an address of the kernel, so only the contexts of Windows itself have records: a program writes the private
-// data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
+// It holds an address of the kernel, so only paging buffers and the contexts of Windows itself have records: a program
+// writes the private data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
 #define VIOGPU_DMA_RECORD_MAGIC 0x414D4456 // 'VDMA'
-#define VIOGPU_DMA_RECORDS      4
+#define VIOGPU_DMA_RECORDS      16
 struct VIOGPU_DMA_RECORD
 {
     UINT Magic;
@@ -82,7 +99,8 @@ struct VIOGPU_DMA_RECORD
 // The engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each
 // has ended, in the same order. Those of the programs carry commands for the host, which runs them in the context of
 // their device: the thread gives them to the host as they come, and several may run at a time. Those of Windows copy
-// surfaces in the memory of the guest: the thread does it itself, once all that came before has ended.
+// surfaces in the memory of the guest, and its paging buffers move memory: the thread does it itself, once all that
+// came before has ended.
 //
 // The order of the ends is not documented. Each is told as the latest one (DXGKARGCB_NOTIFY_INTERRUPT_DATA), so none is
 // told before an earlier one.
@@ -114,7 +132,8 @@ class VioGpuEngine : public VioGpuComponent
     }
     // FALSE when there is still work at Deadline, interrupt time in 100 ns units. At PASSIVE_LEVEL.
     BOOLEAN WaitIdle(ULONGLONG Deadline);
-    // Drops what is queued and what the host runs, and returns once the thread touches no surface. At PASSIVE_LEVEL.
+    // Drops what is queued and what the host runs, and returns once the thread touches no surface. Windows still counts
+    // on what the paging buffers said of the places of its memory, so that is done. At PASSIVE_LEVEL.
     void Reset(void);
 
   private:
@@ -131,6 +150,8 @@ class VioGpuEngine : public VioGpuComponent
         UINT EngineOrdinal;
         VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
+        // Reset came: nothing to report, and only what a paging buffer said of places to do.
+        BOOLEAN Dropped;
         // Of a program that was told of an error: nothing to run or to report.
         BOOLEAN Refused;
         // The commands of a program, NULL for none, and where they go (VioGpuHost3D::Submit).
@@ -169,8 +190,7 @@ class VioGpuEngine : public VioGpuComponent
     void DropStarted(void);
     static void HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status);
     void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
-    // Marks the surfaces of a job as in use, or no longer.
-    static void Hold(_In_ CONST JOB *pJob, BOOLEAN Held);
+    void RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dropped);
     void Notify(_In_ CONST JOB *pJob);
     static KSYNCHRONIZE_ROUTINE NotifyAtInterruptLevel;
 

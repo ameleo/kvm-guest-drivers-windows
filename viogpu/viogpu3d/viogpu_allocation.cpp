@@ -57,21 +57,28 @@ void VioGpuAllocation::ClearPages(void)
     }
 }
 
-void VioGpuAllocation::SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount)
+void VioGpuAllocation::SetPages(PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl)
 {
     PAGED_CODE();
 
     ClearPages();
     m_Address = Address;
-    if (!m_IsSurface)
+    m_pMdl = pOwnMdl;
+}
+
+PMDL VioGpuAllocation::DescribePages(_In_opt_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount)
+{
+    PAGED_CODE();
+
+    if (!m_IsSurface && !m_Memory.IsByWindows)
     {
         // The image of a program is on the host: nobody reads these pages.
-        return;
+        return NULL;
     }
 
-    SIZE_T Size = (SIZE_T)m_Surface.Pitch * m_Surface.Height;
+    SIZE_T Size = m_IsSurface ? (SIZE_T)m_Surface.Pitch * m_Surface.Height : (SIZE_T)m_Memory.Size;
     SIZE_T Offset = (SIZE_T)MdlOffset * PAGE_SIZE;
-    // Only a surface mapped whole can be read or written here. And a partial MDL shares the mapping of its source when
+    // Only what is mapped whole can be read or written here. And a partial MDL shares the mapping of its source when
     // there is one, which would end with it.
     if (pMdl == NULL || MmGetMdlByteOffset(pMdl) != 0 || Offset + Size > MmGetMdlByteCount(pMdl) ||
         PageCount < BYTES_TO_PAGES(Size) || (pMdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)))
@@ -84,16 +91,17 @@ void VioGpuAllocation::SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG 
                   MdlOffset,
                   pMdl != NULL ? MmGetMdlByteCount(pMdl) : 0,
                   pMdl != NULL ? pMdl->MdlFlags : 0));
-        return;
+        return NULL;
     }
     PVOID VirtualAddress = (PUCHAR)MmGetMdlVirtualAddress(pMdl) + Offset;
-    m_pMdl = IoAllocateMdl(VirtualAddress, (ULONG)Size, FALSE, FALSE, NULL);
-    if (m_pMdl == NULL)
+    PMDL pOwnMdl = IoAllocateMdl(VirtualAddress, (ULONG)Size, FALSE, FALSE, NULL);
+    if (pOwnMdl == NULL)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p: no memory\n", __FUNCTION__, this));
-        return;
+        return NULL;
     }
-    IoBuildPartialMdl(pMdl, m_pMdl, VirtualAddress, (ULONG)Size);
+    IoBuildPartialMdl(pMdl, pOwnMdl, VirtualAddress, (ULONG)Size);
+    return pOwnMdl;
 }
 
 PVOID VioGpuAllocation::Map(void)
@@ -242,9 +250,11 @@ static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivate
     if (pRequest->Type == VIOGPU_RESOURCE_TYPE_BLOB)
     {
         IsKnown = pRequest->Blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D &&
-                  (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) == 0;
+                  (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE |
+                                                 VIOGPU_BLOB_FLAG_BY_WINDOWS)) == 0;
     }
-    return IsKnown && pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 && pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
+    return IsKnown && pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 &&
+           pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
            pRequest->CmdSize % sizeof(ULONG) == 0 && pRequest->CmdSize <= Size - sizeof(*pRequest);
 }
 
@@ -346,6 +356,16 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     Memory.Flags = IsShared ? VIOGPU_BLOB_FLAG_USE_SHAREABLE : Request.Blob.blob_flags;
     Memory.BlobId = IsShared ? Request.Shared.blob_id : Request.Blob.blob_id;
     Memory.Size = Request.Size;
+    Memory.PlacedAt = -1;
+    if (!IsShared && (Memory.Flags & VIOGPU_BLOB_FLAG_BY_WINDOWS))
+    {
+        Memory.Flags = (Memory.Flags & ~VIOGPU_BLOB_FLAG_BY_WINDOWS) | VIOGPU_BLOB_FLAG_USE_MAPPABLE;
+        Memory.IsByWindows = TRUE;
+        if (Memory.Size > SHARED_SIZE_OF_WINDOWS)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     if (IsShared && !ReadPicture(&Request, &Memory.Picture))
     {
         return STATUS_INVALID_PARAMETER;
@@ -379,6 +399,18 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
         pInfo->FlagsWddm2.CpuVisible = TRUE;
         pInfo->FlagsWddm2.AccessedPhysically = TRUE;
     }
+    if (Memory.IsByWindows)
+    {
+        // In one piece (AccessedPhysically), at a place that DXGK_OPERATION_NOTIFY_RESIDENCY tells. Evicted through the
+        // aperture segment, which tells the pages of the guest that take the content.
+        pInfo->EvictionSegmentSet = 1;
+        pInfo->PreferredSegment.SegmentId0 = 3;
+        pInfo->SupportedReadSegmentSet = 4;
+        pInfo->SupportedWriteSegmentSet = 4;
+        pInfo->FlagsWddm2.CpuVisible = TRUE;
+        pInfo->FlagsWddm2.AccessedPhysically = TRUE;
+        pInfo->FlagsWddm2.ExplicitResidencyNotification = TRUE;
+    }
     pInfo->pAllocationUsageHint = NULL;
     pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     DbgPrint(TRACE_LEVEL_WARNING,
@@ -391,7 +423,7 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
               Memory.BlobId,
               Memory.Picture.Width,
               Memory.Picture.Height,
-              Memory.Picture.IsPrimary ? " for the screen" : ""));
+              Memory.Picture.IsPrimary ? " for the screen" : Memory.IsByWindows ? " by Windows" : ""));
     return STATUS_SUCCESS;
 }
 
@@ -448,7 +480,7 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter,
         pInfo->EvictionSegmentSet = 1;
         pInfo->PhysicalAdapterIndex = 0;
         // A primary may not be cached nor fixed in memory. The engine uses the pages themselves, not a virtual address:
-        // Windows then maps the surface in its segment, which tells them (VioGpuAllocation::SetPages).
+        // Windows then maps the surface in its segment, which tells them (VioGpuAllocation::DescribePages).
         pInfo->FlagsWddm2.Value = 0;
         pInfo->FlagsWddm2.CpuVisible = TRUE;
         pInfo->FlagsWddm2.AccessedPhysically = TRUE;
@@ -470,7 +502,7 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter,
         while (Created > 0)
         {
             Created--;
-            delete reinterpret_cast<VioGpuAllocation *>(pCreateAllocation->pAllocationInfo[Created].hAllocation);
+            reinterpret_cast<VioGpuAllocation *>(pCreateAllocation->pAllocationInfo[Created].hAllocation)->Release();
             pCreateAllocation->pAllocationInfo[Created].hAllocation = NULL;
         }
         DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s failed with status 0x%X\n", __FUNCTION__, Status));
@@ -499,7 +531,7 @@ NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter,
         {
             pAdapter->GetScreen()->ClearPages(pAllocation, TRUE);
         }
-        delete pAllocation;
+        pAllocation->Release();
     }
     return STATUS_SUCCESS;
 }

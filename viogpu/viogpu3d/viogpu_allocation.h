@@ -84,6 +84,9 @@ struct VIOGPU_MEMORY
     ULONGLONG BlobId;
     ULONGLONG Size;
     VIOGPU_PICTURE Picture;
+    // VIOGPU_BLOB_FLAG_BY_WINDOWS: where the host shows it in the whole shared memory, -1 for nowhere, under the lock.
+    BOOLEAN IsByWindows;
+    LONGLONG PlacedAt;
     // Set once, by VioGpuHost3D::CreateMemory, before the allocation is known to the program.
     UINT ResourceId;
     LONG Epoch;
@@ -105,7 +108,8 @@ class VioGpuAllocation
         ExInitializeFastMutex(&m_MapLock);
         m_Address.QuadPart = 0;
         m_pMdl = NULL;
-        m_Held = 0;
+        m_References = 1;
+        m_IsDestroyed = FALSE;
         m_IsSurface = TRUE;
         RtlZeroMemory(&m_Memory, sizeof(m_Memory));
         ExInitializeFastMutex(&m_Memory.Lock);
@@ -117,7 +121,8 @@ class VioGpuAllocation
         ExInitializeFastMutex(&m_MapLock);
         m_Address.QuadPart = 0;
         m_pMdl = NULL;
-        m_Held = 0;
+        m_References = 1;
+        m_IsDestroyed = FALSE;
         m_IsSurface = FALSE;
         RtlZeroMemory(&m_Surface, sizeof(m_Surface));
         ExInitializeFastMutex(&m_Memory.Lock);
@@ -153,28 +158,36 @@ class VioGpuAllocation
         return m_Address;
     }
 
-    // Windows mapped these pages, whole or not, at this address of the segment.
-    void SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount);
+    // Our own description of the pages that Windows maps, as how long its own lasts is not documented. NULL for pages
+    // that nobody reads, or that cannot be read here.
+    PMDL DescribePages(_In_opt_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount);
+    // Windows mapped it at this address of the segment. Takes the description.
+    void SetPages(PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl);
     void ClearPages(void);
-    // The address of the surface for the processor, NULL if its pages are not known. Valid until ClearPages, which
-    // does not run while the surface is held.
+    // The address of these pages for the processor, NULL if they are not known. Valid until ClearPages.
     PVOID Map(void);
 
-    // The engine has work on it: at any IRQL.
-    void Hold(BOOLEAN Held)
+    // What is in a paging buffer names it: Windows may destroy it before the buffer runs, or never run the buffer. At
+    // PASSIVE_LEVEL.
+    void AddRef(void)
     {
-        if (Held)
+        InterlockedIncrement(&m_References);
+    }
+    void Release(void)
+    {
+        if (InterlockedDecrement(&m_References) == 0)
         {
-            InterlockedIncrement(&m_Held);
-        }
-        else
-        {
-            InterlockedDecrement(&m_Held);
+            delete this;
         }
     }
-    BOOLEAN IsHeld(void) const
+    // Under the mutex of VioGpuScreen.
+    BOOLEAN IsDestroyed(void) const
     {
-        return m_Held != 0;
+        return m_IsDestroyed;
+    }
+    void SetDestroyed(void)
+    {
+        m_IsDestroyed = TRUE;
     }
 
     // Its place in the list of VioGpuScreen, on its own while it has no pages.
@@ -185,11 +198,11 @@ class VioGpuAllocation
     VIOGPU_SURFACE m_Surface;
     VIOGPU_MEMORY m_Memory;
     PHYSICAL_ADDRESS m_Address;
-    // Our own description of its pages: how long the one of Windows lasts is not documented.
     PMDL m_pMdl;
     // Held to map it: the engine and the screen may both need it for the first time.
     FAST_MUTEX m_MapLock;
-    volatile LONG m_Held;
+    volatile LONG m_References;
+    BOOLEAN m_IsDestroyed;
 };
 
 // An allocation opened by a device.

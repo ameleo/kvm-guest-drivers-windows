@@ -106,7 +106,7 @@ void VioGpuEngine::Execute(_In_ JOB *pJob)
 {
     PAGED_CODE();
 
-    if (pJob->pCommands != NULL)
+    if (pJob->pCommands != NULL && !pJob->Dropped)
     {
         StartOnHost(pJob);
         return;
@@ -114,11 +114,20 @@ void VioGpuEngine::Execute(_In_ JOB *pJob)
 
     for (UINT i = 0; i < pJob->RecordCount; i++)
     {
-        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->Records[i].pCommands;
+        VIOGPU_COMMAND *pCommand = (VIOGPU_COMMAND *)pJob->Records[i].pCommands;
         switch (pCommand->Type)
         {
             case VIOGPU_COMMAND_COPY:
-                Copy((CONST VIOGPU_COPY_COMMAND *)pCommand);
+                if (!pJob->Dropped)
+                {
+                    Copy((CONST VIOGPU_COPY_COMMAND *)pCommand);
+                }
+                break;
+            case VIOGPU_COMMAND_MAP:
+            case VIOGPU_COMMAND_UNMAP:
+            case VIOGPU_COMMAND_RESIDENCY:
+            case VIOGPU_COMMAND_TRANSFER:
+                RunMemory((VIOGPU_MEMORY_COMMAND *)pCommand, pJob->Dropped);
                 break;
             default:
                 DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s unknown command %u\n", __FUNCTION__, pCommand->Type));
@@ -126,6 +135,39 @@ void VioGpuEngine::Execute(_In_ JOB *pJob)
         }
     }
     pJob->Ended = TRUE;
+}
+
+void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dropped)
+{
+    PAGED_CODE();
+
+    VioGpuAllocation *pAllocation = pCommand->pAllocation;
+    PHYSICAL_ADDRESS Address;
+    Address.QuadPart = pCommand->Address;
+    switch (pCommand->Header.Type)
+    {
+        case VIOGPU_COMMAND_MAP:
+            m_pAdapter->GetScreen()->SetPages(pAllocation, Address, pCommand->pOwnMdl);
+            break;
+        case VIOGPU_COMMAND_UNMAP:
+            m_pAdapter->GetScreen()->ClearPages(pAllocation, FALSE);
+            break;
+        case VIOGPU_COMMAND_RESIDENCY:
+            m_pAdapter->GetHost3D()->MoveTo(pAllocation->GetMemory(), pCommand->Address);
+            break;
+        case VIOGPU_COMMAND_TRANSFER:
+            if (Dropped)
+            {
+                DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p: a copy is lost\n", __FUNCTION__, pAllocation));
+                break;
+            }
+            m_pAdapter->GetHost3D()->Transfer(pAllocation,
+                                              (ULONGLONG)pCommand->Address,
+                                              pCommand->Size,
+                                              pCommand->ToGuest);
+            break;
+    }
+    pAllocation->Release();
 }
 
 // However long the host takes: Windows decides when it is too long, and resets the engine. What the host refuses, or
@@ -250,25 +292,10 @@ void VioGpuEngine::HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status)
     KeSetEvent(&pThis->m_Work, IO_NO_INCREMENT, FALSE);
 }
 
-void VioGpuEngine::Hold(_In_ CONST JOB *pJob, BOOLEAN Held)
-{
-    for (UINT i = 0; i < pJob->RecordCount; i++)
-    {
-        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->Records[i].pCommands;
-        if (pCommand->Type == VIOGPU_COMMAND_COPY)
-        {
-            CONST VIOGPU_COPY_COMMAND *pCopy = (CONST VIOGPU_COPY_COMMAND *)pCommand;
-            pCopy->pSource->Hold(Held);
-            pCopy->pDestination->Hold(Held);
-        }
-    }
-}
-
 void VioGpuEngine::Queue(_In_ JOB *pJob)
 {
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
-    Hold(pJob, TRUE);
     InsertTailList(&m_Jobs, &pJob->Entry);
     KeClearEvent(&m_Idle);
     KeReleaseSpinLock(&m_Lock, OldIrql);
@@ -444,8 +471,6 @@ BOOLEAN VioGpuEngine::Retire(void)
                 pJob->Kind = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
             }
         }
-        // The surfaces first: Windows may take them back as soon as it knows.
-        Hold(pJob, FALSE);
         if (pJob->Refused)
         {
             // Windows counts it as completed by itself.
@@ -481,7 +506,6 @@ void VioGpuEngine::DropStarted(void)
                   pJob->ContextId,
                   pJob->Ring,
                   pJob->Ended));
-        Hold(pJob, FALSE);
         Release(pJob);
     }
     m_StartedCount = 0;
@@ -494,7 +518,12 @@ void VioGpuEngine::Run(void)
         DropStarted();
         BOOLEAN Any = Retire();
         JOB *pJob = Take();
-        if (pJob != NULL)
+        if (pJob != NULL && pJob->Dropped)
+        {
+            Execute(pJob);
+            Release(pJob);
+        }
+        else if (pJob != NULL)
         {
             InsertTailList(&m_Started, &pJob->Entry);
             m_StartedCount++;
@@ -523,28 +552,19 @@ BOOLEAN VioGpuEngine::WaitIdle(ULONGLONG Deadline)
 
 void VioGpuEngine::Reset(void)
 {
-    LIST_ENTRY Dropped;
-    InitializeListHead(&Dropped);
-
+    ULONG Count = 0;
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
     m_DropStarted = TRUE;
-    // Set again once the thread has dropped what it started.
+    // Set again once the thread has gone through all of it.
     KeClearEvent(&m_Idle);
-    while (!IsListEmpty(&m_Jobs))
+    for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
     {
-        InsertTailList(&Dropped, RemoveHeadList(&m_Jobs));
+        CONTAINING_RECORD(pEntry, JOB, Entry)->Dropped = TRUE;
+        Count++;
     }
     KeReleaseSpinLock(&m_Lock, OldIrql);
 
-    ULONG Count = 0;
-    while (!IsListEmpty(&Dropped))
-    {
-        JOB *pJob = CONTAINING_RECORD(RemoveHeadList(&Dropped), JOB, Entry);
-        Hold(pJob, FALSE);
-        Release(pJob);
-        Count++;
-    }
     KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
     KeWaitForSingleObject(&m_Idle, Executive, KernelMode, FALSE, NULL);
     DbgPrint(TRACE_LEVEL_ERROR,

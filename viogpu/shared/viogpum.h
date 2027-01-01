@@ -178,6 +178,10 @@ C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 #define VIOGPU_BLOB_MEM_HOST3D         0x0002
 #define VIOGPU_BLOB_FLAG_USE_MAPPABLE  0x0001
 #define VIOGPU_BLOB_FLAG_USE_SHAREABLE 0x0002
+// Windows itself has the processor see the memory: make it resident (D3DKMTMakeResident), wait for that, then lock it
+// (D3DKMTLock2). The address stays good when Windows moves the memory, and when the adapter stops. VIOGPU_RES_INFO is
+// refused. Not in the contract yet: no user-mode driver uses it, and the room for it is small.
+#define VIOGPU_BLOB_FLAG_BY_WINDOWS    0x8000
 #pragma pack(1)
 typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
 {
