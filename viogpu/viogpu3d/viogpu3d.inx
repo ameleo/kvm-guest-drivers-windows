@@ -5,6 +5,9 @@
 ;
 ; viogpu3d.inf
 ;
+; This driver does not work on its own: without a Direct3D user-mode driver, Windows has no desktop. None comes with it.
+; Use viogpudo, which needs none, or complete this file for the one you have (viogpu/README.md, "viogpu3d").
+;
 ;Installation Notes:
 ;    Step by step driver installation wiki:
 ;        https://github.com/virtio-win/kvm-guest-drivers-windows/wiki/Driver-installation
@@ -72,7 +75,7 @@ HKR,, MaxCursorSize,               %REG_DWORD%, 64
 HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, UsePresentProgress,          %REG_DWORD%, 0
-; Windows does not start a full driver without this value. "<>" names no driver: there is none yet.
+; Windows does not start a full driver without this value. "<>" names no driver: see the top of this file.
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, "<>","<>","<>","<>"
 
 [VioGpu3D_PCI_MSIX]

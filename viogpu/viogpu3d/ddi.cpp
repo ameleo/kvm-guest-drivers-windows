@@ -270,11 +270,16 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.Flags.Supports3d = pAdapter->GetHost3D()->Has3D();
     Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
     Info.Flags.Wddm2 = 1;
+    Info.Flags.Contract = VIOGPU_CONTRACT_VERSION;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
     RtlCopyMemory(pQueryAdapterInfo->pOutputData, &Info, sizeof(Info));
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s 3D %d, protocols 0x%I64X\n", __FUNCTION__, Info.Flags.Supports3d, Info.SupportedCapsetIDs));
+             ("3D: %s 3D %d, protocols 0x%I64X, contract %u\n",
+              __FUNCTION__,
+              Info.Flags.Supports3d,
+              Info.SupportedCapsetIDs,
+              Info.Flags.Contract));
     return STATUS_SUCCESS;
 }
 

@@ -110,6 +110,10 @@ typedef struct _VIOGPU_ESCAPE
 // What viogpu3d answers to KMTQAITYPE_UMDRIVERPRIVATE, for its user-mode drivers. The layout is that of the viogpu3d of
 // Max (max8rr8) and of utmapp/viogpu-wddm, so that the drivers made for those read it too.
 #define VIOGPU_IAM 0x56696f475055 // "VioGPU"
+// The version of all that this file says between viogpu3d and its user-mode drivers, in Flags.Contract. It changes when
+// a user-mode driver made for the one before would no longer work, and not for an addition that the other flags tell. A
+// user-mode driver refuses to work with a version it does not know, and says so. A driver that does not say has 0.
+#define VIOGPU_CONTRACT_VERSION 1
 typedef struct _VIOGPU_ADAPTERINFO
 {
     ULONGLONG IamVioGPU; // VIOGPU_IAM
@@ -122,7 +126,8 @@ typedef struct _VIOGPU_ADAPTERINFO
         UINT HwQueuePresent : 1;
         UINT VideoNode : 1;
         UINT VideoEncodeNode : 1;
-        UINT Reserved : 25;
+        UINT Reserved : 17;
+        UINT Contract : 8; // VIOGPU_CONTRACT_VERSION, at the end: the others may add flags after theirs
     } Flags;
     // A bit for each protocol the host has, 1 << its capset id, whether the driver knows it or not.
     ULONGLONG SupportedCapsetIDs;

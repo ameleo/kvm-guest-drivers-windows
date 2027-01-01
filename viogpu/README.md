@@ -36,6 +36,30 @@ history can be rewritten. The branch `viogpu-main` holds Ameleo's previous drive
 | **Hardware cursor** | In color, and for monochrome and masked-color shapes such as the text I-beam. | #1735, other shapes by Ameleo |
 | **Diagnostics** | What the host offers is written in the registry, and a build option sends a trace to the serial port. | Ameleo |
 
+## viogpu3d: the driver with 3D, in development
+
+> **`viogpu3d` does not work on its own.** Windows draws the desktop with Direct3D, and looks for a user-mode
+> driver that goes with the kernel one. None comes with this repository. Without one there is no desktop, only
+> what little Windows draws itself. **For a display, use `viogpudo`**, which needs nothing else.
+
+`viogpu3d` is built from the files of `viogpudo`, and adds what a full driver has: memory on the host, contexts,
+and commands that the host's GPU runs. It passes the commands on without reading them, so that it is not tied to
+a protocol of the host. Ameleo uses vDRM, where the guest runs the real driver of the GPU from Mesa.
+
+To install it with user-mode drivers, complete `viogpu3d.inf` before you make the catalog:
+
+- copy their files with the driver, in the driver store (`%13%`);
+- name the Direct3D ones in `UserModeDriverName`, for Direct3D 9, 10, 11 and 12 in this order, `"<>"` for none;
+- name the manifest of the Vulkan one in `VulkanDriverName`.
+
+What they need to know about the kernel driver is in `shared/viogpum.h`. They have to check
+`VIOGPU_ADAPTERINFO.Flags.Contract`, the version of that file's contract, and refuse one that they do not know.
+
+The host needs a `-gl` device with `blob=on` and a shared memory window, such as `hostmem=4G`, and a virglrenderer
+with the protocol, which QEMU turns on with `drm_native_context=on` for vDRM. To keep the 3D programs through a
+sleep, put the device on a PCI Express port and add `x-pcie-pm-no-soft-reset=on`. Do not put the guest to sleep with
+a 3D program open yet: what it writes at that moment may be lost.
+
 ## Host settings
 
 ```
