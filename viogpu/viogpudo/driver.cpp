@@ -51,6 +51,44 @@ tDebugPrintFunc VirtioDebugPrintProc;
 static void InitializeSerialPort(void);
 #endif
 
+#if defined(COM_DEBUG)
+// The level in the registry, the DWORD SerialTrace under Parameters in the key of the driver's service, or the one of
+// the build. It is read when the driver loads: one package can be measured with its traces and, with 0, without.
+static int ReadSerialTraceLevel(IN PUNICODE_STRING RegistryPath)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Service, Parameters;
+    int Level = VIOGPU_SERIAL_TRACE;
+    InitializeObjectAttributes(&Attributes, RegistryPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&Service, KEY_READ, &Attributes)))
+    {
+        return Level;
+    }
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, L"Parameters");
+    InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, Service, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&Parameters, KEY_READ, &Attributes)))
+    {
+        struct
+        {
+            KEY_VALUE_PARTIAL_INFORMATION Info;
+            UCHAR Room[sizeof(ULONG)];
+        } Value;
+        ULONG Length;
+        RtlInitUnicodeString(&Name, L"SerialTrace");
+        NTSTATUS Status =
+            ZwQueryValueKey(Parameters, &Name, KeyValuePartialInformation, &Value, sizeof(Value), &Length);
+        if (NT_SUCCESS(Status) && Value.Info.Type == REG_DWORD && Value.Info.DataLength == sizeof(ULONG))
+        {
+            Level = (int)min(*(UNALIGNED ULONG *)Value.Info.Data, (ULONG)TRACE_LEVEL_VERBOSE);
+        }
+        ZwClose(Parameters);
+    }
+    ZwClose(Service);
+    return Level;
+}
+#endif
+
 void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING RegistryPath)
 {
     UNREFERENCED_PARAMETER(DriverObject);
@@ -65,7 +103,7 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
     bBreakAlways = 1;
     nDebugLevel = TRACE_LEVEL_FATAL;
 #if defined(COM_DEBUG)
-    nDebugLevel = VIOGPU_SERIAL_TRACE;
+    nDebugLevel = ReadSerialTraceLevel(RegistryPath);
     InitializeSerialPort();
     VirtioDebugPrintProc = DebugPrintFuncSerial;
 #elif defined(PRINT_DEBUG)
