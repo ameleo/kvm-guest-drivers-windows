@@ -41,7 +41,8 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 
 // What a full display miniport driver has on top of viogpudo, which brings the rest: its files are built into this
 // driver. Step by step: this is the declaration to Windows, and the least each function may do by its documentation.
-// There is no segment, no allocation and no work for the GPU yet. Every call is traced, to tell which ones Windows makes.
+// There is one segment, and no allocation and no work for the GPU yet. Every call is traced, to tell which ones Windows
+// makes.
 //
 // The documentation of each is at
 // learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
@@ -159,12 +160,52 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
 
+// Windows asks twice: first how many segments there are, without an array of descriptors, then for each of them
+// (learn.microsoft.com/windows-hardware/drivers/display/initializing-use-of-memory-segments).
+//
+// One aperture segment: pages of the guest at addresses of the GPU, which the paging buffer needs to be in. From the
+// viogpu3d of Max (max8rr8), https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943.
+static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+{
+    PAGED_CODE();
+
+    if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3))
+    {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    DXGK_QUERYSEGMENTOUT3 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT3 *)pQueryAdapterInfo->pOutputData;
+    DXGK_SEGMENTDESCRIPTOR3 *pSegment = pSegmentInfo->pSegmentDescriptor;
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %s\n", __FUNCTION__, pSegment == NULL ? "how many" : "which"));
+
+    pSegmentInfo->NbSegment = 1;
+    if (pSegment == NULL)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    // Segments are numbered from 1.
+    pSegmentInfo->PagingBufferSegmentId = 1;
+    pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
+    pSegmentInfo->PagingBufferPrivateDataSize = 0;
+
+    RtlZeroMemory(pSegment, sizeof(*pSegment));
+    pSegment->Flags.Aperture = TRUE;
+    pSegment->Flags.CacheCoherent = TRUE;
+    pSegment->BaseAddress.QuadPart = 0xC0000000;
+    pSegment->Size = 256 * 1024 * PAGE_SIZE;
+    pSegment->CommitLimit = pSegment->Size;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
                                                   _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
     PAGED_CODE();
 
-    NTSTATUS Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+    NTSTATUS Status = pQueryAdapterInfo->Type == DXGKQAITYPE_QUERYSEGMENT3
+                          ? QuerySegments(pQueryAdapterInfo)
+                          : VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
     if (NT_SUCCESS(Status) && pQueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS &&
         pQueryAdapterInfo->OutputDataSize >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, GpuEngineTopology))
     {
@@ -311,7 +352,8 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
     return STATUS_SUCCESS;
 }
 
-// Any error but the two it names is a bugcheck.
+// Any error but the two it names is a bugcheck. Nothing is done: the host does not read the pages of the segment yet,
+// so there is nowhere to map them. To be written with the first thing that reads them.
 static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
