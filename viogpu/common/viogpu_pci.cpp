@@ -292,13 +292,19 @@ PVOID CPciBar::GetVA(PDXGKRNL_INTERFACE pDxgkInterface)
     NTSTATUS Status;
     if (m_BaseVA == nullptr)
     {
+        // DxgkCbMapMemory takes the length as a ULONG.
+        if (m_uSize > MAXULONG)
+        {
+            DbgPrint(TRACE_LEVEL_ERROR, ("%s %I64u bytes are too many to map\n", __FUNCTION__, m_uSize));
+            return nullptr;
+        }
         if (m_bPortSpace)
         {
             if (m_bIoMapped)
             {
                 Status = pDxgkInterface->DxgkCbMapMemory(pDxgkInterface->DeviceHandle,
                                                          m_BasePA,
-                                                         m_uSize,
+                                                         (ULONG)m_uSize,
                                                          TRUE,
                                                          FALSE,
                                                          MmNonCached,
@@ -323,7 +329,7 @@ PVOID CPciBar::GetVA(PDXGKRNL_INTERFACE pDxgkInterface)
         {
             Status = pDxgkInterface->DxgkCbMapMemory(pDxgkInterface->DeviceHandle,
                                                      m_BasePA,
-                                                     m_uSize,
+                                                     (ULONG)m_uSize,
                                                      FALSE,
                                                      FALSE,
                                                      MmNonCached,
@@ -442,6 +448,23 @@ bool CPciResources::Init(PDXGKRNL_INTERFACE pDxgkInterface, PCM_RESOURCE_LIST pR
                             break;
                         }
                         m_Bars[bar] = CPciBar(Start, len, false, true);
+                    }
+                    break;
+                case CmResourceTypeMemoryLarge:
+                    {
+                        // The memory virtio-gpu shares with the host may be a range of 4 GB or more, whose length only
+                        // RtlCmDecodeMemIoResource may read. The driver works without it.
+                        ULONGLONG start = 0;
+                        ULONGLONG len = RtlCmDecodeMemIoResource(pResDescriptor, &start);
+                        PHYSICAL_ADDRESS Start;
+                        Start.QuadPart = (LONGLONG)start;
+                        int largeBar = virtio_get_bar_index(&pci_config, Start);
+                        DbgPrint(TRACE_LEVEL_FATAL,
+                                 ("Found large IO memory at %08I64X(%I64u) bar %d\n", Start.QuadPart, len, largeBar));
+                        if (largeBar >= 0)
+                        {
+                            m_Bars[largeBar] = CPciBar(Start, len, false, true);
+                        }
                     }
                     break;
                 case CmResourceTypeDma:
