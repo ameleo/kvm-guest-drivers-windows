@@ -561,8 +561,10 @@ NTSTATUS VioGpuDod::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQuery
                 {
                     pDriverCaps->MaxPointerWidth = m_pHWDevice->GetCursor()->GetMaxSize();
                     pDriverCaps->MaxPointerHeight = m_pHWDevice->GetCursor()->GetMaxSize();
-                    // Only 32-bit color shapes: Windows draws monochrome and masked-color pointers itself.
+                    // Windows draws the shapes a driver does not take into the frame buffer.
                     pDriverCaps->PointerCaps.Color = 1;
+                    pDriverCaps->PointerCaps.MaskedColor = 1;
+                    pDriverCaps->PointerCaps.Monochrome = 1;
                 }
                 pDriverCaps->SupportNonVGA = IsVgaDevice();
                 pDriverCaps->SupportSmoothRotation = TRUE;

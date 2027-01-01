@@ -289,9 +289,9 @@ NTSTATUS VioGpuCursor::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetP
     NTSTATUS status;
     Lock();
     UINT ScanoutId = ScanoutOfLocked(SourceId);
-    if (!pSetPointerShape->Flags.Color)
+    if (!pSetPointerShape->Flags.Color && !pSetPointerShape->Flags.MaskedColor && !pSetPointerShape->Flags.Monochrome)
     {
-        // Not in PointerCaps: Windows draws monochrome and masked-color pointers itself.
+        // Not in PointerCaps: Windows draws the pointer itself.
         status = STATUS_NOT_SUPPORTED;
     }
     else if (m_pResource == NULL)
@@ -513,17 +513,45 @@ void VioGpuCursor::RetryHidesLocked(void)
     }
 }
 
+// A pixel of a shape as A8R8G8B8, the format of the cursor resource. The device cannot invert the picture behind the
+// pointer, or XOR with it, so the pixels that ask for it are opaque instead: black in a monochrome shape, such as the
+// text I-beam, and their own color in a masked-color one, except an XOR with black, which changes nothing.
+static ULONG ShapePixel(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, UINT x, UINT y)
+{
+    PAGED_CODE();
+
+    CONST BYTE *line = (CONST BYTE *)pSetPointerShape->pPixels + (SIZE_T)y * pSetPointerShape->Pitch;
+    if (pSetPointerShape->Flags.Monochrome)
+    {
+        // The AND mask, then the XOR mask, of one bit per pixel and Height lines each.
+        BYTE bit = (BYTE)(0x80 >> (x & 7));
+        BOOLEAN And = (line[x >> 3] & bit) != 0;
+        BOOLEAN Xor = (line[(SIZE_T)pSetPointerShape->Height * pSetPointerShape->Pitch + (x >> 3)] & bit) != 0;
+        return And ? (Xor ? 0xFF000000 : 0) : (Xor ? 0xFFFFFFFF : 0xFF000000);
+    }
+
+    ULONG pixel = ((CONST ULONG *)line)[x];
+    if (pSetPointerShape->Flags.MaskedColor)
+    {
+        // The top byte tells whether the color replaces the screen's, 0, or is XORed with it, 0xFF.
+        ULONG color = pixel & 0x00FFFFFF;
+        return ((pixel >> 24) != 0 && color == 0) ? 0 : (0xFF000000 | color);
+    }
+    return pixel;
+}
+
 // Puts a shape in the image, unless the image holds it already. Windows sets the same shape on every source, and sets
-// it again when another source shows the pointer: a comparison costs a memcmp, an upload a round trip to the host.
+// it again when another source shows the pointer: a comparison costs less than an upload, a round trip to the host.
 // STATUS_INVALID_PARAMETER for an empty shape or one the resource does not hold; STATUS_DEVICE_BUSY for a new image
-// while an upload is still on the ring, which reads the resource. Color shapes only, A8R8G8B8 like the resource.
+// while an upload is still on the ring, which reads the resource.
 NTSTATUS VioGpuCursor::LoadShapeLocked(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
 {
     PAGED_CODE();
 
     UINT w = pSetPointerShape->Width;
     UINT h = pSetPointerShape->Height;
-    if (w == 0 || h == 0 || w > m_Size || h > m_Size || pSetPointerShape->Pitch < w * 4)
+    UINT MinPitch = pSetPointerShape->Flags.Monochrome ? (w + 7) / 8 : w * 4;
+    if (w == 0 || h == 0 || w > m_Size || h > m_Size || pSetPointerShape->Pitch < MinPitch)
     {
         // Windows sends none larger than MaxPointerWidth/Height.
         DbgPrint(TRACE_LEVEL_ERROR,
@@ -538,17 +566,19 @@ NTSTATUS VioGpuCursor::LoadShapeLocked(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetP
     }
 
     PBYTE image = (PBYTE)m_pResource->GetVirtualAddress();
-    CONST BYTE *pixels = (CONST BYTE *)pSetPointerShape->pPixels;
     SIZE_T pitch = (SIZE_T)m_Size * 4;
-    SIZE_T row = (SIZE_T)w * 4;
     if (w == m_W && h == m_H && pSetPointerShape->XHot == m_HotX && pSetPointerShape->YHot == m_HotY)
     {
-        UINT y = 0;
-        while (y < h && RtlCompareMemory(image + y * pitch, pixels + (SIZE_T)y * pSetPointerShape->Pitch, row) == row)
+        BOOLEAN Same = TRUE;
+        for (UINT y = 0; y < h && Same; y++)
         {
-            y++;
+            CONST ULONG *line = (CONST ULONG *)(image + y * pitch);
+            for (UINT x = 0; x < w && Same; x++)
+            {
+                Same = line[x] == ShapePixel(pSetPointerShape, x, y);
+            }
         }
-        if (y == h)
+        if (Same)
         {
             return STATUS_SUCCESS;
         }
@@ -563,7 +593,11 @@ NTSTATUS VioGpuCursor::LoadShapeLocked(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetP
     RtlZeroMemory(image, pitch * m_Size);
     for (UINT y = 0; y < h; y++)
     {
-        RtlCopyMemory(image + y * pitch, pixels + (SIZE_T)y * pSetPointerShape->Pitch, row);
+        ULONG *line = (ULONG *)(image + y * pitch);
+        for (UINT x = 0; x < w; x++)
+        {
+            line[x] = ShapePixel(pSetPointerShape, x, y);
+        }
     }
     m_W = w;
     m_H = h;
