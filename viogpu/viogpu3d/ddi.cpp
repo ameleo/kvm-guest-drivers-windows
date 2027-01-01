@@ -1,0 +1,403 @@
+/*
+ * Copyright (C) 2019-2022 Red Hat, Inc.
+ *
+ * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met :
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and / or other materials provided with the distribution.
+ * 3. Neither the names of the copyright holders nor the names of their contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+#include "driver.h"
+#include "viogpudo.h"
+#include "helper.h"
+#include "baseobj.h"
+
+#if !DBG
+#include "ddi.tmh"
+#else
+// In driver.cpp of viogpudo.
+void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING RegistryPath);
+#endif
+
+// What a full display miniport driver has on top of viogpudo, which brings the rest: its files are built into this
+// driver. Step by step: this is the declaration to Windows, and the least each function may do by its documentation.
+// There is no segment, no allocation and no work for the GPU yet. Every call is traced, to tell which ones Windows makes.
+//
+// The documentation of each is at
+// learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
+
+static DXGKDDI_QUERYADAPTERINFO VioGpu3DQueryAdapterInfo;
+static DXGKDDI_CREATEDEVICE VioGpu3DCreateDevice;
+static DXGKDDI_DESTROYDEVICE VioGpu3DDestroyDevice;
+static DXGKDDI_CREATECONTEXT VioGpu3DCreateContext;
+static DXGKDDI_DESTROYCONTEXT VioGpu3DDestroyContext;
+static DXGKDDI_CREATEALLOCATION VioGpu3DCreateAllocation;
+static DXGKDDI_DESTROYALLOCATION VioGpu3DDestroyAllocation;
+static DXGKDDI_DESCRIBEALLOCATION VioGpu3DDescribeAllocation;
+static DXGKDDI_OPENALLOCATIONINFO VioGpu3DOpenAllocation;
+static DXGKDDI_CLOSEALLOCATION VioGpu3DCloseAllocation;
+static DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA VioGpu3DGetStandardAllocationDriverData;
+static DXGKDDI_ACQUIRESWIZZLINGRANGE VioGpu3DAcquireSwizzlingRange;
+static DXGKDDI_RELEASESWIZZLINGRANGE VioGpu3DReleaseSwizzlingRange;
+static DXGKDDI_BUILDPAGINGBUFFER VioGpu3DBuildPagingBuffer;
+static DXGKDDI_RENDER VioGpu3DRender;
+static DXGKDDI_PRESENT VioGpu3DPresent;
+static DXGKDDI_PATCH VioGpu3DPatch;
+static DXGKDDI_SUBMITCOMMAND VioGpu3DSubmitCommand;
+static DXGKDDI_PREEMPTCOMMAND VioGpu3DPreemptCommand;
+static DXGKDDI_QUERYCURRENTFENCE VioGpu3DQueryCurrentFence;
+static DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3DSetVidPnSourceAddress;
+static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
+static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
+static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
+
+// The warnings are in the traces a test package has on.
+#define TRACE_CALL() DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__))
+
+#pragma code_seg(push)
+#pragma code_seg("INIT")
+
+extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
+{
+    PAGED_CODE();
+    WPP_INIT_TRACING(pDriverObject, pRegistryPath);
+
+    DbgPrint(TRACE_LEVEL_FATAL, ("---> viogpu3d build on %s %s\n", __DATE__, __TIME__));
+
+    DRIVER_INITIALIZATION_DATA InitialData = {0};
+
+    // The version viogpudo declares: only what differs between the two kinds of driver changes here.
+    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
+
+    // The functions of viogpudo. Not its DxgkDdiPresentDisplayOnly, which only a display-only driver has.
+    InitialData.DxgkDdiAddDevice = VioGpuDodAddDevice;
+    InitialData.DxgkDdiStartDevice = VioGpuDodStartDevice;
+    InitialData.DxgkDdiStopDevice = VioGpuDodStopDevice;
+    InitialData.DxgkDdiResetDevice = VioGpuDodResetDevice;
+    InitialData.DxgkDdiRemoveDevice = VioGpuDodRemoveDevice;
+    InitialData.DxgkDdiDispatchIoRequest = VioGpuDodDispatchIoRequest;
+    InitialData.DxgkDdiInterruptRoutine = VioGpuDodInterruptRoutine;
+    InitialData.DxgkDdiDpcRoutine = VioGpuDodDpcRoutine;
+    InitialData.DxgkDdiQueryChildRelations = VioGpuDodQueryChildRelations;
+    InitialData.DxgkDdiQueryChildStatus = VioGpuDodQueryChildStatus;
+    InitialData.DxgkDdiQueryDeviceDescriptor = VioGpuDodQueryDeviceDescriptor;
+    InitialData.DxgkDdiSetPowerState = VioGpuDodSetPowerState;
+    InitialData.DxgkDdiUnload = VioGpuDodUnload;
+    InitialData.DxgkDdiSetPointerPosition = VioGpuDodSetPointerPosition;
+    InitialData.DxgkDdiSetPointerShape = VioGpuDodSetPointerShape;
+    InitialData.DxgkDdiEscape = VioGpuDodEscape;
+    InitialData.DxgkDdiIsSupportedVidPn = VioGpuDodIsSupportedVidPn;
+    InitialData.DxgkDdiRecommendFunctionalVidPn = VioGpuDodRecommendFunctionalVidPn;
+    InitialData.DxgkDdiEnumVidPnCofuncModality = VioGpuDodEnumVidPnCofuncModality;
+    InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpuDodSetVidPnSourceVisibility;
+    InitialData.DxgkDdiCommitVidPn = VioGpuDodCommitVidPn;
+    InitialData.DxgkDdiUpdateActiveVidPnPresentPath = VioGpuDodUpdateActiveVidPnPresentPath;
+    InitialData.DxgkDdiRecommendMonitorModes = VioGpuDodRecommendMonitorModes;
+    InitialData.DxgkDdiQueryVidPnHWCapability = VioGpuDodQueryVidPnHWCapability;
+    InitialData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = VioGpuDodStopDeviceAndReleasePostDisplayOwnership;
+    InitialData.DxgkDdiSystemDisplayEnable = VioGpuDodSystemDisplayEnable;
+    InitialData.DxgkDdiSystemDisplayWrite = VioGpuDodSystemDisplayWrite;
+    InitialData.DxgkDdiControlInterrupt = VioGpuDodControlInterrupt;
+    InitialData.DxgkDdiGetScanLine = VioGpuDodGetScanLine;
+
+    // The functions of this file.
+    InitialData.DxgkDdiQueryAdapterInfo = VioGpu3DQueryAdapterInfo;
+    InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
+    InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
+    InitialData.DxgkDdiCreateContext = VioGpu3DCreateContext;
+    InitialData.DxgkDdiDestroyContext = VioGpu3DDestroyContext;
+    InitialData.DxgkDdiCreateAllocation = VioGpu3DCreateAllocation;
+    InitialData.DxgkDdiDestroyAllocation = VioGpu3DDestroyAllocation;
+    InitialData.DxgkDdiDescribeAllocation = VioGpu3DDescribeAllocation;
+    InitialData.DxgkDdiOpenAllocation = VioGpu3DOpenAllocation;
+    InitialData.DxgkDdiCloseAllocation = VioGpu3DCloseAllocation;
+    InitialData.DxgkDdiGetStandardAllocationDriverData = VioGpu3DGetStandardAllocationDriverData;
+    InitialData.DxgkDdiAcquireSwizzlingRange = VioGpu3DAcquireSwizzlingRange;
+    InitialData.DxgkDdiReleaseSwizzlingRange = VioGpu3DReleaseSwizzlingRange;
+    InitialData.DxgkDdiBuildPagingBuffer = VioGpu3DBuildPagingBuffer;
+    InitialData.DxgkDdiRender = VioGpu3DRender;
+    InitialData.DxgkDdiPresent = VioGpu3DPresent;
+    InitialData.DxgkDdiPatch = VioGpu3DPatch;
+    InitialData.DxgkDdiSubmitCommand = VioGpu3DSubmitCommand;
+    InitialData.DxgkDdiPreemptCommand = VioGpu3DPreemptCommand;
+    InitialData.DxgkDdiQueryCurrentFence = VioGpu3DQueryCurrentFence;
+    InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
+    InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
+    InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
+    InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
+
+    NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
+    if (!NT_SUCCESS(Status))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("DxgkInitialize failed with Status: 0x%X\n", Status));
+    }
+    return Status;
+}
+
+#pragma code_seg(pop)
+
+#pragma code_seg(push)
+#pragma code_seg("PAGE")
+
+static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
+                                                  _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+{
+    PAGED_CODE();
+
+    NTSTATUS Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+    if (NT_SUCCESS(Status) && pQueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS &&
+        pQueryAdapterInfo->OutputDataSize >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, GpuEngineTopology))
+    {
+        DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+        // One engine, and contexts (DxgkDdiCreateContext).
+        pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+        pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
+    }
+    // A type not answered yet may be the one Windows needs to go on.
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s type %d, %u bytes: 0x%X\n",
+              __FUNCTION__,
+              pQueryAdapterInfo->Type,
+              pQueryAdapterInfo->OutputDataSize,
+              Status));
+    return Status;
+}
+
+// A device and a context hold nothing yet, but Windows needs a handle for each.
+struct VIOGPU3D_OBJECT
+{
+    HANDLE hParent;
+};
+
+static HANDLE CreateObject(HANDLE hParent)
+{
+    PAGED_CODE();
+
+    VIOGPU3D_OBJECT *pObject = new (NonPagedPoolNx) VIOGPU3D_OBJECT;
+    if (pObject != NULL)
+    {
+        pObject->hParent = hParent;
+    }
+    return pObject;
+}
+
+static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *pCreateDevice)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+
+    HANDLE hObject = CreateObject(hAdapter);
+    if (hObject == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    pCreateDevice->hDevice = hObject;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDestroyDevice(_In_ CONST HANDLE hDevice)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    delete reinterpret_cast<VIOGPU3D_OBJECT *>(hDevice);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s node %u, flags 0x%X\n", __FUNCTION__, pCreateContext->NodeOrdinal, pCreateContext->Flags.Value));
+
+    HANDLE hObject = CreateObject(hDevice);
+    if (hObject == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    pCreateContext->hContext = hObject;
+    // The buffers Windows makes for the context: small ones, as no command goes into them yet.
+    pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
+    pCreateContext->ContextInfo.DmaBufferSegmentSet = 0;
+    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 0;
+    pCreateContext->ContextInfo.AllocationListSize = 16;
+    pCreateContext->ContextInfo.PatchLocationListSize = 16;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    delete reinterpret_cast<VIOGPU3D_OBJECT *>(hContext);
+    return STATUS_SUCCESS;
+}
+
+// There is no allocation yet: none is described, made or opened.
+
+static NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CREATEALLOCATION *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_NO_MEMORY;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_DESTROYALLOCATION *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_DESCRIBEALLOCATION *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_OPENALLOCATION *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS APIENTRY VioGpu3DCloseAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_CLOSEALLOCATION *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE,
+                                                                 _Inout_ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pData)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s type %d\n", __FUNCTION__, pData->StandardAllocationType));
+    return STATUS_NO_MEMORY;
+}
+
+static NTSTATUS APIENTRY VioGpu3DAcquireSwizzlingRange(_In_ CONST HANDLE, _Inout_ DXGKARG_ACQUIRESWIZZLINGRANGE *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_GRAPHICS_UNSWIZZLING_APERTURE_UNSUPPORTED;
+}
+
+static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+// Any error but the two it names is a bugcheck.
+static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
+                                                   _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s operation %d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
+    return STATUS_SUCCESS;
+}
+
+// No user-mode driver comes with this one, so no command buffer is known.
+static NTSTATUS APIENTRY VioGpu3DRender(_In_ CONST HANDLE, _Inout_ DXGKARG_RENDER *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRESENT *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+// The GPU has done all it was given, which is nothing.
+static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE, _Inout_ DXGKARG_QUERYCURRENTFENCE *pCurrentFence)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    pCurrentFence->CurrentFence = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+#pragma code_seg(pop)
+
+// Called above PASSIVE_LEVEL: not paged.
+#pragma code_seg(push)
+#pragma code_seg()
+
+// An error from any of the next three is a bugcheck. A command submitted is not completed yet: Windows then takes the
+// GPU as hung.
+
+static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PATCH *)
+{
+    TRACE_CALL();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE, _In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand)
+{
+    DbgPrint(TRACE_LEVEL_ERROR,
+             ("3D: %s fence %u, not completed yet\n", __FUNCTION__, pSubmitCommand->SubmissionFenceId));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE, _In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
+{
+    DbgPrint(TRACE_LEVEL_ERROR,
+             ("3D: %s fence %u, not completed yet\n", __FUNCTION__, pPreemptCommand->PreemptionFenceId));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE,
+                                                       _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
+{
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s source %u\n", __FUNCTION__, pSetVidPnSourceAddress->VidPnSourceId));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DCollectDbgInfo(_In_ CONST HANDLE, _In_ CONST DXGKARG_COLLECTDBGINFO *pCollectDbgInfo)
+{
+    DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s reason 0x%X\n", __FUNCTION__, pCollectDbgInfo->Reason));
+    return STATUS_SUCCESS;
+}
+
+#pragma code_seg(pop)
