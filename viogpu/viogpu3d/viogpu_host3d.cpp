@@ -36,6 +36,29 @@
 #include "viogpu_host3d.tmh"
 #endif
 
+// The capability of a shared memory region, as the virtio specification lays it out ("Shared memory capability"). The
+// VirtIO library does not read it.
+#define VIRTIO_PCI_CAP_SHARED_MEMORY 8
+// The region of virtio-gpu that the host maps blob resources into.
+#define VIRTIO_GPU_SHM_HOST_VISIBLE  1
+#pragma pack(1)
+struct VIRTIO_SHARED_MEMORY_CAP
+{
+    UCHAR Vendor; // PCI_CAPABILITY_ID_VENDOR_SPECIFIC
+    UCHAR Next;
+    UCHAR Length;
+    UCHAR Type;
+    UCHAR Bar;
+    UCHAR Id;
+    UCHAR Padding[2];
+    ULONG Offset;
+    ULONG Size;
+    ULONG OffsetHigh;
+    ULONG SizeHigh;
+};
+#pragma pack()
+C_ASSERT(sizeof(VIRTIO_SHARED_MEMORY_CAP) == 24);
+
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
 
@@ -45,6 +68,71 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_pAdapter = pAdapter;
     RtlZeroMemory(m_Infos, sizeof(m_Infos));
     m_Capsets = 0;
+    m_SharedAddress.QuadPart = 0;
+    m_SharedSize = 0;
+}
+
+NTSTATUS VioGpuHost3D::Start(void)
+{
+    PAGED_CODE();
+    FindSharedMemory();
+    return STATUS_SUCCESS;
+}
+
+void VioGpuHost3D::FindSharedMemory(void)
+{
+    PAGED_CODE();
+
+    UCHAR Config[256] = {};
+    ULONG BytesRead = 0;
+    PDXGKRNL_INTERFACE pDxgkInterface = m_pAdapter->GetDxgkInterface();
+    NTSTATUS Status = pDxgkInterface->DxgkCbReadDeviceSpace(pDxgkInterface->DeviceHandle,
+                                                            DXGK_WHICHSPACE_CONFIG,
+                                                            Config,
+                                                            0,
+                                                            sizeof(Config),
+                                                            &BytesRead);
+    CONST PCI_COMMON_HEADER *pHeader = (CONST PCI_COMMON_HEADER *)Config;
+    if (!NT_SUCCESS(Status) || BytesRead != sizeof(Config) || !(pHeader->Status & PCI_STATUS_CAPABILITIES_LIST))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s no capabilities, status 0x%X, %lu bytes\n", __FUNCTION__, Status, BytesRead));
+        return;
+    }
+
+    // Each capability is at least a multiple of four bytes, which bounds their number.
+    UCHAR Offset = pHeader->u.type0.CapabilitiesPtr & ~3;
+    for (UINT i = 0; i < sizeof(Config) / 4 && Offset >= sizeof(PCI_COMMON_HEADER); i++)
+    {
+        CONST VIRTIO_SHARED_MEMORY_CAP *pCap = (CONST VIRTIO_SHARED_MEMORY_CAP *)&Config[Offset];
+        if (Offset + sizeof(*pCap) <= sizeof(Config) && pCap->Vendor == PCI_CAPABILITY_ID_VENDOR_SPECIFIC &&
+            pCap->Length >= sizeof(*pCap) && pCap->Type == VIRTIO_PCI_CAP_SHARED_MEMORY &&
+            pCap->Id == VIRTIO_GPU_SHM_HOST_VISIBLE && pCap->Bar < PCI_TYPE0_ADDRESSES)
+        {
+            CPciBar *pBar = m_pAdapter->GetPciResources()->GetPciBar(pCap->Bar);
+            ULONGLONG Start = pCap->Offset | ((ULONGLONG)pCap->OffsetHigh << 32);
+            ULONGLONG Size = pCap->Size | ((ULONGLONG)pCap->SizeHigh << 32);
+            BOOLEAN Usable = Size != 0 && Start <= pBar->GetSize() && Size <= pBar->GetSize() - Start &&
+                             BYTE_OFFSET(Start) == 0 && BYTE_OFFSET(Size) == 0;
+            DbgPrint(Usable ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+                     ("3D: %s %I64u bytes at 0x%I64X of BAR %u, which is at 0x%I64X with %I64u: %s\n",
+                      __FUNCTION__,
+                      Size,
+                      Start,
+                      pCap->Bar,
+                      pBar->GetPA().QuadPart,
+                      pBar->GetSize(),
+                      Usable ? "taken" : "not taken"));
+            if (Usable)
+            {
+                m_SharedAddress.QuadPart = pBar->GetPA().QuadPart + (LONGLONG)Start;
+                m_SharedSize = Size;
+            }
+            return;
+        }
+        Offset = Config[Offset + 1] & ~3;
+    }
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s the device has none\n", __FUNCTION__));
 }
 
 BOOLEAN VioGpuHost3D::Has3D(void) const

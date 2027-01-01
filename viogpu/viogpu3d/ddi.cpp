@@ -42,8 +42,9 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 
 // What a full display miniport driver has on top of viogpudo, which brings the rest: its files are built into this
 // driver. Step by step: this is the declaration to Windows, and the least each function may do by its documentation.
-// There is one segment, surfaces in it (viogpu_allocation.cpp), and an engine that copies between them
-// (viogpu_engine.cpp). Every call is traced, to tell which ones Windows makes.
+// There are two segments, surfaces in the first one (viogpu_allocation.cpp), an engine that copies between them
+// (viogpu_engine.cpp), and what the host has for 3D (viogpu_host3d.cpp). Every call is traced, to tell which ones
+// Windows makes.
 //
 // The documentation of each is at
 // learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
@@ -71,6 +72,9 @@ static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ID      1
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
+#define APERTURE_SEGMENT_SIZE    0x40000000LL
+// The memory shared with the host, after it. The address is the driver's choice too.
+#define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
 
 // The warnings are in the traces a test package has on.
 #define TRACE_CALL() DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__))
@@ -165,7 +169,10 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 //
 // One aperture segment: pages of the guest at addresses of the GPU, which the paging buffer needs to be in. From the
 // viogpu3d of Max (max8rr8), https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943.
-static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+//
+// Then the memory shared with the host, when there is some, after utmapp/viogpu-wddm: memory of the GPU, which the
+// processor sees too. No surface may go there yet (SupportedWriteSegmentSet), so Windows has nothing to put in it.
+static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
     PAGED_CODE();
 
@@ -178,7 +185,9 @@ static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapter
     DXGK_SEGMENTDESCRIPTOR3 *pSegment = pSegmentInfo->pSegmentDescriptor;
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %s\n", __FUNCTION__, pSegment == NULL ? "how many" : "which"));
 
-    pSegmentInfo->NbSegment = 1;
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    ULONGLONG SharedSize = pAdapter != NULL ? pAdapter->GetHost3D()->GetSharedSize() : 0;
+    pSegmentInfo->NbSegment = SharedSize != 0 ? 2 : 1;
     if (pSegment == NULL)
     {
         return STATUS_SUCCESS;
@@ -193,8 +202,20 @@ static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapter
     pSegment->Flags.Aperture = TRUE;
     pSegment->Flags.CacheCoherent = TRUE;
     pSegment->BaseAddress.QuadPart = APERTURE_SEGMENT_ADDRESS;
-    pSegment->Size = 256 * 1024 * PAGE_SIZE;
+    pSegment->Size = APERTURE_SEGMENT_SIZE;
     pSegment->CommitLimit = pSegment->Size;
+
+    if (SharedSize != 0)
+    {
+        // CacheCoherent is for aperture segments only, whatever the host maps.
+        pSegment++;
+        RtlZeroMemory(pSegment, sizeof(*pSegment));
+        pSegment->Flags.CpuVisible = TRUE;
+        pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
+        pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
+        pSegment->Size = (SIZE_T)SharedSize;
+        pSegment->CommitLimit = pSegment->Size;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -213,6 +234,7 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     VIOGPU_ADAPTERINFO Info = {};
     Info.IamVioGPU = VIOGPU_IAM;
     Info.Flags.Supports3d = pAdapter->GetHost3D()->Has3D();
+    Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
     RtlCopyMemory(pQueryAdapterInfo->pOutputData, &Info, sizeof(Info));
@@ -233,7 +255,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
             Status = QueryPrivate(hAdapter, pQueryAdapterInfo);
             break;
         case DXGKQAITYPE_QUERYSEGMENT3:
-            Status = QuerySegments(pQueryAdapterInfo);
+            Status = QuerySegments(hAdapter, pQueryAdapterInfo);
             break;
         default:
             Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);

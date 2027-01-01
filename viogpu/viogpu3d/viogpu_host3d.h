@@ -38,6 +38,9 @@ class VioGpuAdapter;
 // (4). The driver gives the list to the programs as the host gave it, and knows none of them: the user-mode driver of a
 // protocol looks for its own.
 //
+// And the memory it shares with the guest, a window in a BAR of the device, where the host will put what the programs
+// map. A program sees nothing in it yet.
+//
 // A component of its adapter: the list is read each time the device opens, as the host may not be the same after a
 // sleep.
 //
@@ -47,6 +50,7 @@ class VioGpuHost3D : public VioGpuComponent
 {
   public:
     void Init(_In_ VioGpuAdapter *pAdapter);
+    NTSTATUS Start(void) override;
     void Open(void) override;
     void Close(void) override;
 
@@ -58,7 +62,20 @@ class VioGpuHost3D : public VioGpuComponent
         return (ULONGLONG)m_Capsets;
     }
 
+    // Where the processor sees the shared memory, and its size, 0 when the device has none. They stay the same while
+    // the adapter exists.
+    PHYSICAL_ADDRESS GetSharedAddress(void) const
+    {
+        return m_SharedAddress;
+    }
+    ULONGLONG GetSharedSize(void) const
+    {
+        return m_SharedSize;
+    }
+
   private:
+    void FindSharedMemory(void);
+
     struct CAPSET
     {
         ULONG MaxVersion;
@@ -69,4 +86,6 @@ class VioGpuHost3D : public VioGpuComponent
     // Of the protocols in m_Capsets, which is set last.
     CAPSET m_Infos[VIRTIO_GPU_MAX_CAPSET_ID + 1];
     volatile LONG64 m_Capsets;
+    PHYSICAL_ADDRESS m_SharedAddress;
+    ULONGLONG m_SharedSize;
 };
