@@ -16,9 +16,21 @@
 #define TRACE_LEVEL_RESERVED9   9
 #endif // TRACE_LEVEL_INFORMATION
 
+// A debugging aid, off by default: the level, TRACE_LEVEL_*, of the traces to write to COM1 (0x3F8) rather than to the
+// kernel debugger. It needs nothing in the guest, which has no screen to start a trace collector from when the display
+// is what fails: run QEMU with -serial file:viogpu.log and read the file on the host. It programs COM1, which a guest
+// may use for a console or a kernel debugger, so no build for others has it. Only in a DBG build, which Win11 Release
+// x64 is, by UseDebugLibraries; the others trace through WPP.
+#ifndef VIOGPU_SERIAL_TRACE
+#define VIOGPU_SERIAL_TRACE 0
+#endif
+
 #if DBG
+#if VIOGPU_SERIAL_TRACE
+#define COM_DEBUG 1
+#else
 #define PRINT_DEBUG 1
-//#define COM_DEBUG 1
+#endif
 
     extern int nDebugLevel;
     extern int bBreakAlways;

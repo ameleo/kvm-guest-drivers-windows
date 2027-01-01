@@ -47,6 +47,10 @@ int bBreakAlways;
 tDebugPrintFunc VirtioDebugPrintProc;
 
 #ifdef DBG
+#if defined(COM_DEBUG)
+static void InitializeSerialPort(void);
+#endif
+
 void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING RegistryPath)
 {
     UNREFERENCED_PARAMETER(DriverObject);
@@ -61,6 +65,8 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
     bBreakAlways = 1;
     nDebugLevel = TRACE_LEVEL_FATAL;
 #if defined(COM_DEBUG)
+    nDebugLevel = VIOGPU_SERIAL_TRACE;
+    InitializeSerialPort();
     VirtioDebugPrintProc = DebugPrintFuncSerial;
 #elif defined(PRINT_DEBUG)
     VirtioDebugPrintProc = DebugPrintFuncKdPrint;
@@ -656,8 +662,42 @@ VOID APIENTRY VioGpuDodSystemDisplayWrite(_In_ VOID *pDeviceContext,
 
 #if defined(COM_DEBUG)
 
-#define RHEL_DEBUG_PORT  ((PUCHAR)0x3F8)
-#define TEMP_BUFFER_SIZE 256
+// COM1, a 16550 UART: the data register, which is the low byte of the divisor while the divisor latch is open, and the
+// registers after it.
+#define RHEL_DEBUG_PORT     ((PUCHAR)0x3F8)
+#define RHEL_DEBUG_PORT_IER (RHEL_DEBUG_PORT + 1)
+#define RHEL_DEBUG_PORT_FCR (RHEL_DEBUG_PORT + 2)
+#define RHEL_DEBUG_PORT_LCR (RHEL_DEBUG_PORT + 3)
+#define RHEL_DEBUG_PORT_LSR (RHEL_DEBUG_PORT + 5)
+#define RHEL_LCR_8N1        0x03
+#define RHEL_LCR_DLAB       0x80
+#define RHEL_LSR_THR_EMPTY  0x20
+// How long a byte waits for the one before it, in microseconds: without a UART the trace is lost, and nothing else.
+#define RHEL_DEBUG_TX_WAIT  20000
+#define TEMP_BUFFER_SIZE    256
+
+// 115200 baud, 8N1, with the FIFOs and without interrupts: on a port not set up, all of the trace would be lost.
+static void InitializeSerialPort(void)
+{
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT_IER, 0);
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT_LCR, RHEL_LCR_DLAB);
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, 1);
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT_IER, 0);
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT_LCR, RHEL_LCR_8N1);
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT_FCR, 0xC7);
+}
+
+// Sends a byte once the UART has room for it: one sent earlier would replace the last.
+static void SerialPutChar(UCHAR c)
+{
+    for (ULONG i = 0;
+         i < RHEL_DEBUG_TX_WAIT && (READ_PORT_UCHAR(RHEL_DEBUG_PORT_LSR) & RHEL_LSR_THR_EMPTY) == 0;
+         i++)
+    {
+        KeStallExecutionProcessor(1);
+    }
+    WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, c);
+}
 
 void DebugPrintFuncSerial(const char *format, ...)
 {
@@ -677,10 +717,13 @@ void DebugPrintFuncSerial(const char *format, ...)
         buf[0] = 'O';
         buf[1] = '\n';
     }
-    if (len)
+    for (size_t i = 0; i < len; i++)
     {
-        WRITE_PORT_BUFFER_UCHAR(RHEL_DEBUG_PORT, (PUCHAR)buf, (ULONG)len);
-        WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, '\r');
+        if (buf[i] == '\n')
+        {
+            SerialPutChar('\r');
+        }
+        SerialPutChar((UCHAR)buf[i]);
     }
     va_end(list);
 }
