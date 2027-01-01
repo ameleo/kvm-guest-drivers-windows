@@ -118,6 +118,11 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return virtio_is_feature_enabled(m_u64GuestFeatures, Feature);
     }
+    // Whether the device offers a feature, negotiated or not.
+    BOOLEAN HostOffers(UINT Feature)
+    {
+        return virtio_is_feature_enabled(m_u64HostFeatures, Feature);
+    }
     UINT32 ReadConfigEvents(void);
     void ClearConfigEvents(UINT32 Events);
     BOOLEAN ModeFits(ULONG Width, ULONG Height);

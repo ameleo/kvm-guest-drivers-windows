@@ -2520,6 +2520,17 @@ NTSTATUS VioGpuDod::SetRegisterInfo(_In_ ULONG Id, _In_ DWORD MemSize)
         }
     } while (0);
 
+    // What the host offers and what the driver took of it, to tell from the guest which way the pictures go. Nothing
+    // reads them back, so a failure is none of the start's.
+    DWORD HostVirgl = m_pHWDevice->HostOffers(VIRTIO_GPU_F_VIRGL);
+    DWORD HostBlob = m_pHWDevice->HostOffers(VIRTIO_GPU_F_RESOURCE_BLOB);
+    DWORD UsesBlob = m_pHWDevice->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
+    DWORD Scanouts = m_pHWDevice->GetNumScanouts();
+    WriteRegistryDWORD(DevInstRegKeyHandle, L"HostFeatureVirgl", &HostVirgl);
+    WriteRegistryDWORD(DevInstRegKeyHandle, L"HostFeatureResourceBlob", &HostBlob);
+    WriteRegistryDWORD(DevInstRegKeyHandle, L"UsesResourceBlob", &UsesBlob);
+    WriteRegistryDWORD(DevInstRegKeyHandle, L"HostNumScanouts", &Scanouts);
+
     ZwClose(DevInstRegKeyHandle);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
