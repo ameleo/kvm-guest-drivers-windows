@@ -80,6 +80,9 @@ struct VIOGPU_MEMORY_COMMAND
     ULONGLONG Size;
     PMDL pOwnMdl;
     BOOLEAN ToGuest;
+    // For a copy, the numbers of the pages of the guest. Fewer than Size takes when they are not known.
+    UINT PageCount;
+    PFN_NUMBER Pages[ANYSIZE_ARRAY];
 };
 
 // The private data of a DMA buffer, a record for each call that wrote to it: a submission gives the address of the

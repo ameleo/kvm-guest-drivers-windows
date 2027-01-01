@@ -70,13 +70,13 @@ PMDL VioGpuAllocation::DescribePages(_In_opt_ PMDL pMdl, ULONG MdlOffset, SIZE_T
 {
     PAGED_CODE();
 
-    if (!m_IsSurface && !m_Memory.IsByWindows)
+    if (!m_IsSurface)
     {
-        // The image of a program is on the host: nobody reads these pages.
+        // What a program has is on the host, and the copies of it find its pages on their own (VioGpuPagingSpace).
         return NULL;
     }
 
-    SIZE_T Size = m_IsSurface ? (SIZE_T)m_Surface.Pitch * m_Surface.Height : (SIZE_T)m_Memory.Size;
+    SIZE_T Size = (SIZE_T)m_Surface.Pitch * m_Surface.Height;
     SIZE_T Offset = (SIZE_T)MdlOffset * PAGE_SIZE;
     // Only what is mapped whole can be read or written here. And a partial MDL shares the mapping of its source when
     // there is one, which would end with it.
@@ -401,8 +401,8 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     }
     if (Memory.IsByWindows)
     {
-        // In one piece (AccessedPhysically), at a place that DXGK_OPERATION_NOTIFY_RESIDENCY tells. Evicted through the
-        // aperture segment, which tells the pages of the guest that take the content.
+        // In one piece (AccessedPhysically), at a place that DXGK_OPERATION_NOTIFY_RESIDENCY tells. Evicted to the
+        // memory of the guest, with a copy whose page tables tell the pages that take the content (VioGpuPagingSpace).
         pInfo->EvictionSegmentSet = 1;
         pInfo->PreferredSegment.SegmentId0 = 3;
         pInfo->SupportedReadSegmentSet = 4;

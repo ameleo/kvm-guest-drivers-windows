@@ -186,6 +186,12 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
 
+// The most bytes that a command copies: a DMA buffer that runs for two seconds makes Windows reset the adapter.
+#define TRANSFER_MAX 0x400000ULL
+
+#define PAGING_BUFFER_SIZE (10 * PAGE_SIZE)
+C_ASSERT(sizeof(VIOGPU_MEMORY_COMMAND) + (TRANSFER_MAX >> PAGE_SHIFT) * sizeof(PFN_NUMBER) <= PAGING_BUFFER_SIZE);
+
 // Windows asks twice: first how many segments there are, without an array of descriptors, then for each of them
 // (learn.microsoft.com/windows-hardware/drivers/display/initializing-use-of-memory-segments).
 //
@@ -228,7 +234,7 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     // 0 is system memory. In the aperture segment, which the processor does not see, the reset after a timeout failed
     // in the driver this one is compared with.
     pSegmentInfo->PagingBufferSegmentId = 0;
-    pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
+    pSegmentInfo->PagingBufferSize = PAGING_BUFFER_SIZE;
     pSegmentInfo->PagingBufferPrivateDataSize = VIOGPU_DMA_RECORDS * sizeof(VIOGPU_DMA_RECORD);
 
     RtlZeroMemory(pSegment, sizeof(*pSegment));
@@ -517,6 +523,7 @@ static NTSTATUS APIENTRY VioGpu3DCreateProcess(_In_ CONST HANDLE, _Inout_ DXGKAR
         return STATUS_NO_MEMORY;
     }
     pProcess->hDxgkProcess = pCreateProcess->hDxgkProcess;
+    pProcess->IsSystem = pCreateProcess->Flags.SystemProcess;
     pCreateProcess->hKmdProcess = pProcess;
     return STATUS_SUCCESS;
 }
@@ -629,32 +636,31 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
     return STATUS_SUCCESS;
 }
 
-// The most bytes that a command copies: a DMA buffer that runs for two seconds makes Windows reset the adapter.
-#define TRANSFER_MAX 0x400000ULL
-
-// Writes a command to a paging buffer, with a reference on the allocation. FALSE when there is no room.
-static BOOLEAN AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER *pArgs,
-                                UINT Type,
-                                _In_ VioGpuAllocation *pAllocation,
-                                LONGLONG Address,
-                                ULONGLONG Size,
-                                BOOLEAN ToGuest)
+// Writes a command to a paging buffer, with a reference on the allocation, and room for the numbers of PageCount pages,
+// which the caller fills. NULL when there is no room.
+static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER *pArgs,
+                                               UINT Type,
+                                               _In_ VioGpuAllocation *pAllocation,
+                                               LONGLONG Address,
+                                               ULONGLONG Size = 0,
+                                               UINT PageCount = 0)
 {
     PAGED_CODE();
 
-    if (pArgs->pDmaBuffer == NULL || pArgs->DmaSize < sizeof(VIOGPU_MEMORY_COMMAND) ||
-        pArgs->pDmaBufferPrivateData == NULL || pArgs->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_RECORD))
+    UINT CommandSize = sizeof(VIOGPU_MEMORY_COMMAND) + PageCount * sizeof(PFN_NUMBER);
+    if (pArgs->pDmaBuffer == NULL || pArgs->DmaSize < CommandSize || pArgs->pDmaBufferPrivateData == NULL ||
+        pArgs->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_RECORD))
     {
-        return FALSE;
+        return NULL;
     }
     VIOGPU_MEMORY_COMMAND *pCommand = (VIOGPU_MEMORY_COMMAND *)pArgs->pDmaBuffer;
-    RtlZeroMemory(pCommand, sizeof(*pCommand));
+    RtlZeroMemory(pCommand, CommandSize);
     pCommand->Header.Type = Type;
-    pCommand->Header.Size = sizeof(*pCommand);
+    pCommand->Header.Size = CommandSize;
     pCommand->pAllocation = pAllocation;
     pCommand->Address = Address;
     pCommand->Size = Size;
-    pCommand->ToGuest = ToGuest;
+    pCommand->PageCount = PageCount;
     if (Type == VIOGPU_COMMAND_MAP)
     {
         pCommand->pOwnMdl = pAllocation->DescribePages(pArgs->MapApertureSegment.pMdl,
@@ -667,10 +673,10 @@ static BOOLEAN AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER *pArgs,
     pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
     pRecord->Size = pCommand->Header.Size;
     pRecord->pCommands = pCommand;
-    pArgs->pDmaBuffer = pCommand + 1;
+    pArgs->pDmaBuffer = (UCHAR *)pCommand + CommandSize;
     pArgs->pDmaBufferPrivateData = pRecord + 1;
     pArgs->DmaBufferPrivateDataSize -= sizeof(*pRecord);
-    return TRUE;
+    return pCommand;
 }
 
 // Writes what Windows wants done with its memory, for the engine to do in its turn. What needs nothing done succeeds
@@ -679,24 +685,34 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
     PAGED_CODE();
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE)
     {
-        // Nothing reads the tables. For a surface, the trace tells whether its pages came this way.
+        // The tables themselves stay as they are: nothing reads them. Only the copies of Windows need what its own say.
         CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate = &pBuildPagingBuffer->UpdatePageTable;
+        CONST VIOGPU3D_PROCESS *pProcess = reinterpret_cast<CONST VIOGPU3D_PROCESS *>(pUpdate->hProcess);
+        BOOLEAN IsSystem = pProcess == NULL || pProcess->IsSystem;
         CONST DXGK_PTE *pFirst = pUpdate->NumPageTableEntries != 0 ? pUpdate->pPageTableEntries : NULL;
         DbgPrint(pUpdate->hAllocation != NULL ? TRACE_LEVEL_WARNING : TRACE_LEVEL_VERBOSE,
-                 ("3D: %s page table level %u, %p, %u entries, repeat %u, first 0x%I64X at 0x%I64X\n",
+                 ("3D: %s page table of %p, system %u, at 0x%I64X, level %u, %p, %u entries, repeat %u, "
+                  "first 0x%I64X at 0x%I64X\n",
                   __FUNCTION__,
+                  pProcess,
+                  IsSystem,
+                  pUpdate->FirstPteVirtualAddress,
                   pUpdate->PageTableLevel,
                   pUpdate->hAllocation,
                   pUpdate->NumPageTableEntries,
                   pUpdate->Flags.Repeat,
                   pFirst != NULL ? pFirst->Flags : 0,
                   pFirst != NULL ? pFirst->PageAddress : 0));
+        if (pAdapter != NULL && IsSystem)
+        {
+            pAdapter->GetHost3D()->GetPagingSpace()->Update(pUpdate);
+        }
         return STATUS_SUCCESS;
     }
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s operation %d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
-    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter == NULL)
     {
         return STATUS_SUCCESS;
@@ -713,14 +729,14 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             {
                 LONGLONG Address = APERTURE_SEGMENT_ADDRESS +
                                    (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_MAP, pAllocation, Address, 0, FALSE);
+                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_MAP, pAllocation, Address) != NULL;
             }
             break;
         case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation);
             if (pAllocation != NULL)
             {
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0, 0, FALSE);
+                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0) != NULL;
             }
             break;
         case DXGK_OPERATION_NOTIFY_RESIDENCY:
@@ -744,9 +760,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                 IsWritten = AddMemoryCommand(pBuildPagingBuffer,
                                              VIOGPU_COMMAND_RESIDENCY,
                                              pAllocation,
-                                             IsThere ? Place : -1,
-                                             0,
-                                             FALSE);
+                                             IsThere ? Place : -1) != NULL;
             }
             break;
         }
@@ -760,12 +774,14 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                 break;
             }
             DbgPrint(TRACE_LEVEL_WARNING,
-                     ("3D: %s %p, transfer %d of %I64u bytes at %I64u, pass %u\n",
+                     ("3D: %s %p, transfer %d of %I64u bytes at %I64u, from 0x%I64X to 0x%I64X, pass %u\n",
                       __FUNCTION__,
                       pAllocation,
                       pTransfer->TransferDirection,
                       pTransfer->TransferSizeInBytes,
                       pTransfer->AllocationOffsetInBytes,
+                      pTransfer->SourceVirtualAddress,
+                      pTransfer->DestinationVirtualAddress,
                       pBuildPagingBuffer->MultipassOffset));
             if (pTransfer->TransferDirection == DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL)
             {
@@ -777,12 +793,28 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             if (Done < pTransfer->TransferSizeInBytes)
             {
                 ULONGLONG Size = min(pTransfer->TransferSizeInBytes - Done, TRANSFER_MAX);
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer,
-                                             VIOGPU_COMMAND_TRANSFER,
-                                             pAllocation,
-                                             (LONGLONG)(pTransfer->AllocationOffsetInBytes + Done),
-                                             Size,
-                                             pTransfer->TransferDirection == DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM);
+                VIOGPU_MEMORY_COMMAND *pCommand =
+                    AddMemoryCommand(pBuildPagingBuffer,
+                                     VIOGPU_COMMAND_TRANSFER,
+                                     pAllocation,
+                                     (LONGLONG)(pTransfer->AllocationOffsetInBytes + Done),
+                                     Size,
+                                     (UINT)(Size >> PAGE_SHIFT));
+                IsWritten = pCommand != NULL;
+                if (IsWritten)
+                {
+                    pCommand->ToGuest = pTransfer->TransferDirection == DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM;
+                    // The offset in the allocation is not for these addresses.
+                    D3DGPU_VIRTUAL_ADDRESS Guest = pCommand->ToGuest ? pTransfer->DestinationVirtualAddress
+                                                                     : pTransfer->SourceVirtualAddress;
+                    if (!pAdapter->GetHost3D()->GetPagingSpace()->GetPages(Guest + Done,
+                                                                           pCommand->PageCount,
+                                                                           pCommand->Pages))
+                    {
+                        // VioGpuHost3D::Transfer tells that the copy is not done.
+                        pCommand->PageCount = 0;
+                    }
+                }
                 if (IsWritten && Done + Size < pTransfer->TransferSizeInBytes)
                 {
                     pBuildPagingBuffer->MultipassOffset++;

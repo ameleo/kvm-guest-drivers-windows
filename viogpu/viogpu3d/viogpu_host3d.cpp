@@ -82,6 +82,7 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Kept = FALSE;
     m_Epoch = 1;
     m_ContextIds.Init(1);
+    m_PagingSpace.Init();
     ExInitializeFastMutex(&m_PlacesLock);
     m_pPlacesBuffer = NULL;
 }
@@ -108,6 +109,7 @@ NTSTATUS VioGpuHost3D::Start(void)
 void VioGpuHost3D::Stop(void)
 {
     PAGED_CODE();
+    m_PagingSpace.Clear();
     if (m_pPlacesBuffer != NULL)
     {
         ULONG Taken = RtlNumberOfSetBits(&m_Places);
@@ -706,17 +708,56 @@ static void CopyFromDevice(_Out_writes_bytes_(Size) VOID *pTo, _In_reads_bytes_(
     RtlCopyMemory(pTo, pFrom, Size);
 }
 
+// Copies between the memory of the host, mapped at pHost, and pages of the guest. Windows holds the pages until the
+// paging buffer that names them ends.
+static NTSTATUS CopyPages(_Inout_updates_bytes_(Count *PAGE_SIZE) UCHAR *pHost,
+                          _In_reads_(Count) CONST PFN_NUMBER *pPages,
+                          UINT Count,
+                          BOOLEAN ToGuest)
+{
+    PAGED_CODE();
+    for (UINT First = 0, Next; First < Count; First = Next)
+    {
+        // Those that follow each other, together.
+        for (Next = First + 1; Next < Count && pPages[Next] == pPages[Next - 1] + 1;)
+        {
+            Next++;
+        }
+        PHYSICAL_ADDRESS Address;
+        Address.QuadPart = (LONGLONG)pPages[First] << PAGE_SHIFT;
+        SIZE_T Size = (SIZE_T)(Next - First) * PAGE_SIZE;
+        PVOID pGuest = MmMapIoSpaceEx(Address, Size, PAGE_READWRITE);
+        if (pGuest == NULL)
+        {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (ToGuest)
+        {
+            CopyFromDevice(pGuest, pHost + (SIZE_T)First * PAGE_SIZE, Size);
+        }
+        else
+        {
+            RtlCopyMemory(pHost + (SIZE_T)First * PAGE_SIZE, pGuest, Size);
+        }
+        MmUnmapIoSpace(pGuest, Size);
+    }
+    return STATUS_SUCCESS;
+}
+
 // Windows tells the eviction before the copy to the guest, and the place after the copy from it: the memory is then
 // nowhere, and the host shows it in the part of the driver for the time of the copy.
-void VioGpuHost3D::Transfer(_Inout_ VioGpuAllocation *pAllocation, ULONGLONG Offset, ULONGLONG Size, BOOLEAN ToGuest)
+void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
+                            ULONGLONG Offset,
+                            ULONGLONG Size,
+                            BOOLEAN ToGuest,
+                            _In_reads_(PageCount) CONST PFN_NUMBER *pPages,
+                            UINT PageCount)
 {
     PAGED_CODE();
 
     LARGE_INTEGER Frequency;
     LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
-    VIOGPU_MEMORY *pMemory = pAllocation->GetMemory();
-    PUCHAR pGuest = (PUCHAR)pAllocation->Map();
-    NTSTATUS Status = pGuest != NULL ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+    NTSTATUS Status = PageCount != 0 && PageCount == Size >> PAGE_SHIFT ? STATUS_SUCCESS : STATUS_NOT_FOUND;
     ExAcquireFastMutex(&pMemory->Lock);
     if (NT_SUCCESS(Status) && (Offset > pMemory->Size || Size > pMemory->Size - Offset || Size > MAXLONG))
     {
@@ -742,14 +783,7 @@ void VioGpuHost3D::Transfer(_Inout_ VioGpuAllocation *pAllocation, ULONGLONG Off
         }
         else
         {
-            if (ToGuest)
-            {
-                CopyFromDevice(pGuest + Offset, pHost, (SIZE_T)Size);
-            }
-            else
-            {
-                RtlCopyMemory(pHost, pGuest + Offset, (SIZE_T)Size);
-            }
+            Status = CopyPages((UCHAR *)pHost, pPages, PageCount, ToGuest);
             KeMemoryBarrier();
             MmUnmapIoSpace(pHost, (SIZE_T)Size);
         }

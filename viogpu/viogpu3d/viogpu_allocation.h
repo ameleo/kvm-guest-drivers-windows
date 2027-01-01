@@ -243,8 +243,11 @@ struct VIOGPU3D_CONTEXT
     BOOLEAN IsVirtual;
 };
 
-// A process that uses the adapter. Its virtual addresses are kept by Windows only: nothing reads them yet.
+// A process that uses the adapter. The virtual addresses of a program are kept by Windows only: nothing reads them.
 struct VIOGPU3D_PROCESS
 {
     HANDLE hDxgkProcess;
+    // The one that Windows does its paging in (VioGpuPagingSpace). The documentation does not say that this process and
+    // the one of the flag SystemProcess are the same.
+    BOOLEAN IsSystem;
 };

@@ -164,10 +164,12 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
                 DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p: a copy is lost\n", __FUNCTION__, pAllocation));
                 break;
             }
-            m_pAdapter->GetHost3D()->Transfer(pAllocation,
+            m_pAdapter->GetHost3D()->Transfer(pAllocation->GetMemory(),
                                               (ULONGLONG)pCommand->Address,
                                               pCommand->Size,
-                                              pCommand->ToGuest);
+                                              pCommand->ToGuest,
+                                              pCommand->Pages,
+                                              pCommand->PageCount);
             break;
     }
     pAllocation->Release();

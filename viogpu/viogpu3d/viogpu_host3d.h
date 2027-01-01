@@ -36,6 +36,7 @@
 #include "viogpu_idr.h"
 #include "viogpu_queue.h"
 #include "viogpu_component.h"
+#include "viogpu_paging.h"
 
 class VioGpuAdapter;
 struct VIOGPU3D_DEVICE;
@@ -43,7 +44,6 @@ struct VIOGPU3D_DEVICE;
 // For VIOGPU_BLOB_FLAG_BY_WINDOWS: the end of the shared memory, where Windows chooses the places.
 #define SHARED_SIZE_OF_WINDOWS 0x40000000ULL
 struct VIOGPU_MEMORY;
-class VioGpuAllocation;
 struct VIOGPU_OPEN_ALLOCATION;
 
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
@@ -93,7 +93,16 @@ class VioGpuHost3D : public VioGpuComponent
     // Windows has put the memory there, in its part, or taken it away (-1).
     void MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset);
     // Copies a part of such memory to or from the pages of the guest that stand for it while it is not there.
-    void Transfer(_Inout_ VioGpuAllocation *pAllocation, ULONGLONG Offset, ULONGLONG Size, BOOLEAN ToGuest);
+    void Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
+                  ULONGLONG Offset,
+                  ULONGLONG Size,
+                  BOOLEAN ToGuest,
+                  _In_reads_(PageCount) CONST PFN_NUMBER *pPages,
+                  UINT PageCount);
+    VioGpuPagingSpace *GetPagingSpace(void)
+    {
+        return &m_PagingSpace;
+    }
     // The device keeps its state in D3, as No_Soft_Reset in its PCI power management capability says: what the host
     // has is still there after a sleep. Else going to D0 resets it.
     BOOLEAN KeepsStateInD3(void) const
@@ -144,6 +153,7 @@ class VioGpuHost3D : public VioGpuComponent
     static BOOLEAN CloseWindow(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen);
 
   private:
+    VioGpuPagingSpace m_PagingSpace;
     void ReadCapabilities(void);
     void UseSharedMemory(_In_ CONST struct VIRTIO_SHARED_MEMORY_CAP *pCap);
     BOOLEAN HasCapset(UINT Id) const
