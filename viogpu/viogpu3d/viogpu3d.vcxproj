@@ -251,6 +251,7 @@
     <ClInclude Include="..\common\bitops.h" />
     <ClInclude Include="..\common\edid.h" />
     <ClInclude Include="..\common\helper.h" />
+    <ClInclude Include="viogpu_allocation.h" />
     <ClInclude Include="..\viogpudo\driver.h" />
     <ClInclude Include="..\viogpudo\trace.h" />
     <ClInclude Include="..\viogpudo\viogpudo.h" />
@@ -263,6 +264,7 @@
     <ClCompile Include="..\common\viogpu_queue.cpp" />
     <ClCompile Include="..\common\viogpu_commands.cpp" />
     <ClCompile Include="ddi.cpp" />
+    <ClCompile Include="viogpu_allocation.cpp" />
     <ClCompile Include="..\viogpudo\driver.cpp" />
     <ClCompile Include="..\viogpudo\viogpudo.cpp" />
     <ClCompile Include="..\viogpudo\viogpu_hostdisplays.cpp" />

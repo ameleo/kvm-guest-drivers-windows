@@ -31,6 +31,7 @@
 #include "viogpudo.h"
 #include "helper.h"
 #include "baseobj.h"
+#include "viogpu_allocation.h"
 
 #if !DBG
 #include "ddi.tmh"
@@ -41,8 +42,8 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 
 // What a full display miniport driver has on top of viogpudo, which brings the rest: its files are built into this
 // driver. Step by step: this is the declaration to Windows, and the least each function may do by its documentation.
-// There is one segment, and no allocation and no work for the GPU yet. Every call is traced, to tell which ones Windows
-// makes.
+// There is one segment, surfaces in it (viogpu_allocation.cpp), and no work for the GPU yet. Every call is traced, to
+// tell which ones Windows makes.
 //
 // The documentation of each is at
 // learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
@@ -52,12 +53,6 @@ static DXGKDDI_CREATEDEVICE VioGpu3DCreateDevice;
 static DXGKDDI_DESTROYDEVICE VioGpu3DDestroyDevice;
 static DXGKDDI_CREATECONTEXT VioGpu3DCreateContext;
 static DXGKDDI_DESTROYCONTEXT VioGpu3DDestroyContext;
-static DXGKDDI_CREATEALLOCATION VioGpu3DCreateAllocation;
-static DXGKDDI_DESTROYALLOCATION VioGpu3DDestroyAllocation;
-static DXGKDDI_DESCRIBEALLOCATION VioGpu3DDescribeAllocation;
-static DXGKDDI_OPENALLOCATIONINFO VioGpu3DOpenAllocation;
-static DXGKDDI_CLOSEALLOCATION VioGpu3DCloseAllocation;
-static DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA VioGpu3DGetStandardAllocationDriverData;
 static DXGKDDI_ACQUIRESWIZZLINGRANGE VioGpu3DAcquireSwizzlingRange;
 static DXGKDDI_RELEASESWIZZLINGRANGE VioGpu3DReleaseSwizzlingRange;
 static DXGKDDI_BUILDPAGINGBUFFER VioGpu3DBuildPagingBuffer;
@@ -291,51 +286,6 @@ static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
     TRACE_CALL();
     delete reinterpret_cast<VIOGPU3D_OBJECT *>(hContext);
     return STATUS_SUCCESS;
-}
-
-// There is no allocation yet: none is described, made or opened.
-
-static NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CREATEALLOCATION *)
-{
-    PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_NO_MEMORY;
-}
-
-static NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_DESTROYALLOCATION *)
-{
-    PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_DESCRIBEALLOCATION *)
-{
-    PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_INVALID_PARAMETER;
-}
-
-static NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_OPENALLOCATION *)
-{
-    PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_INVALID_PARAMETER;
-}
-
-static NTSTATUS APIENTRY VioGpu3DCloseAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_CLOSEALLOCATION *)
-{
-    PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS APIENTRY VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE,
-                                                                 _Inout_ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pData)
-{
-    PAGED_CODE();
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s type %d\n", __FUNCTION__, pData->StandardAllocationType));
-    return STATUS_NO_MEMORY;
 }
 
 static NTSTATUS APIENTRY VioGpu3DAcquireSwizzlingRange(_In_ CONST HANDLE, _Inout_ DXGKARG_ACQUIRESWIZZLINGRANGE *)

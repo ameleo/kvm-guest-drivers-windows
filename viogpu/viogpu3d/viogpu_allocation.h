@@ -1,0 +1,81 @@
+/*
+ * Copyright (C) 2019-2022 Red Hat, Inc.
+ *
+ * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met :
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and / or other materials provided with the distribution.
+ * 3. Neither the names of the copyright holders nor the names of their contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+#pragma once
+#include "helper.h"
+
+// The surfaces Windows makes: the primary of each source, and the shadow and staging ones it copies through. They are
+// in the memory of the guest only; the host is not told about them yet.
+//
+// After the VioGpuAllocation of the viogpu3d of Max (max8rr8),
+// https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943. What describes a surface is not tied to the
+// protocol of a 3D driver here.
+
+DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA VioGpu3DGetStandardAllocationDriverData;
+DXGKDDI_CREATEALLOCATION VioGpu3DCreateAllocation;
+DXGKDDI_DESTROYALLOCATION VioGpu3DDestroyAllocation;
+DXGKDDI_DESCRIBEALLOCATION VioGpu3DDescribeAllocation;
+DXGKDDI_OPENALLOCATIONINFO VioGpu3DOpenAllocation;
+DXGKDDI_CLOSEALLOCATION VioGpu3DCloseAllocation;
+
+// The private data of an allocation. VioGpu3DGetStandardAllocationDriverData writes it and Windows hands it back to
+// VioGpu3DCreateAllocation, but a program can send its own: none of it is used before IsSurfaceValid.
+#define VIOGPU_SURFACE_MAGIC 0x46535756 // 'VWSF'
+struct VIOGPU_SURFACE
+{
+    UINT Magic;
+    UINT Width;
+    UINT Height;
+    UINT Pitch;
+    D3DDDIFORMAT Format;
+    // Of a primary; 0/0 for the others.
+    D3DDDI_RATIONAL RefreshRate;
+};
+
+class VioGpuAllocation
+{
+  public:
+    VioGpuAllocation(_In_ CONST VIOGPU_SURFACE *pSurface) : m_Surface(*pSurface)
+    {
+    }
+
+    CONST VIOGPU_SURFACE *GetSurface(void) const
+    {
+        return &m_Surface;
+    }
+
+  private:
+    VIOGPU_SURFACE m_Surface;
+};
+
+// An allocation opened by a device.
+struct VIOGPU_OPEN_ALLOCATION
+{
+    D3DKMT_HANDLE hAllocation;
+};
