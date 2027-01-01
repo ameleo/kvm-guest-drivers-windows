@@ -628,7 +628,12 @@ NTSTATUS VioGpuDod::ControlInterrupt(_In_ CONST DXGK_INTERRUPT_TYPE InterruptTyp
 {
     PAGED_CODE();
 
-    if (InterruptType != DXGK_INTERRUPT_CRTC_VSYNC && InterruptType != DXGK_INTERRUPT_DISPLAYONLY_VSYNC)
+    BOOLEAN IsVSync = InterruptType == DXGK_INTERRUPT_CRTC_VSYNC || InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+#if defined(VIOGPU3D)
+    IsVSync = IsVSync || InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+              InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+#endif
+    if (!IsVSync)
     {
         return STATUS_NOT_IMPLEMENTED;
     }

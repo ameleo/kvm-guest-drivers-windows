@@ -43,7 +43,8 @@ class VioGpuAdapter;
 // follows, whether or not it was reported. The modes' signal has no blanking (BuildVideoSignalInfo), the scan line has:
 // without one, a caller waiting for the blank would wait forever.
 //
-// viogpu3d is a full driver: it reports DXGK_INTERRUPT_CRTC_VSYNC instead, with the address of the primary on display.
+// viogpu3d is a full driver: it reports DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 instead, with the number of
+// the flip on display (DXGK_MULTIPLANE_OVERLAY_PLANE3::PresentId), for the desktop, its only plane.
 //
 // A component: the timer lives from Start to Stop, and runs only between Open and Close. A listener of the display
 // controller: each commit tells it which targets have a path, and their lines.
@@ -63,8 +64,8 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     void Control(BOOLEAN Enable);
     NTSTATUS GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine);
 #if defined(VIOGPU3D)
-    // The address, in its segment, of the primary a source displays from now on. At any IRQL.
-    void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address);
+    // The number of the flip that a source displays from now on. At any IRQL.
+    void SetSourcePresentId(UINT SourceId, LONG64 PresentId);
 #endif
 
   private:
@@ -95,7 +96,7 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     UINT m_Source[MAX_CHILDREN];
     volatile LONG m_Lines[MAX_CHILDREN];
 #if defined(VIOGPU3D)
-    // Per source, the address SetSourceAddress gave, 0 before any.
-    volatile LONG64 m_Address[MAX_VIEWS];
+    // Per source, the number SetSourcePresentId gave, 0 before any.
+    volatile LONG64 m_PresentId[MAX_VIEWS];
 #endif
 };

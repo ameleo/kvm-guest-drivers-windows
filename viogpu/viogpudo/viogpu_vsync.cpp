@@ -81,7 +81,7 @@ VioGpuVSync::VioGpuVSync(void)
 #if defined(VIOGPU3D)
     for (UINT SourceId = 0; SourceId < MAX_VIEWS; ++SourceId)
     {
-        m_Address[SourceId] = 0;
+        m_PresentId[SourceId] = 0;
     }
 #endif
 }
@@ -246,11 +246,11 @@ PAGED_CODE_SEG_END
 // Non-paged from here: Tick runs at DISPATCH_LEVEL, Notify at the device's interrupt level.
 
 #if defined(VIOGPU3D)
-void VioGpuVSync::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address)
+void VioGpuVSync::SetSourcePresentId(UINT SourceId, LONG64 PresentId)
 {
     if (SourceId < MAX_VIEWS)
     {
-        InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
+        InterlockedExchange64(&m_PresentId[SourceId], PresentId);
     }
 }
 #endif
@@ -328,16 +328,25 @@ BOOLEAN VioGpuVSync::Notify(_In_opt_ PVOID Context)
         {
             DXGKARGCB_NOTIFY_INTERRUPT_DATA NotifyInterrupt = {};
 #if defined(VIOGPU3D)
-            // A commit may take the source away meanwhile. Windows does not take a NULL address.
+            // A commit may take the source away meanwhile.
             UINT SourceId = pThis->m_Source[TargetId];
-            LONG64 Address = SourceId < MAX_VIEWS ? InterlockedCompareExchange64(&pThis->m_Address[SourceId], 0, 0) : 0;
-            if (Address == 0)
+            if (SourceId >= MAX_VIEWS)
             {
                 continue;
             }
-            NotifyInterrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-            NotifyInterrupt.CrtcVsync.VidPnTargetId = TargetId;
-            NotifyInterrupt.CrtcVsync.PhysicalAddress.QuadPart = Address;
+            // The clock is the one of DxgkDdiCalibrateGpuClock.
+            LARGE_INTEGER Frequency;
+            LARGE_INTEGER Counter = KeQueryPerformanceCounter(&Frequency);
+            DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 Plane = {};
+            Plane.PresentId = (ULONGLONG)InterlockedCompareExchange64(&pThis->m_PresentId[SourceId], 0, 0);
+            NotifyInterrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            NotifyInterrupt.Flags.ValidPhysicalAdapterMask = 1;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = TargetId;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &Plane;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = (ULONGLONG)Frequency.QuadPart;
+            NotifyInterrupt.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = (ULONGLONG)Counter.QuadPart;
 #else
             NotifyInterrupt.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
             NotifyInterrupt.DisplayOnlyVsync.VidPnTargetId = TargetId;

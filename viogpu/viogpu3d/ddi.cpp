@@ -76,6 +76,8 @@ static DXGKDDI_SUBMITCOMMANDVIRTUAL VioGpu3DSubmitCommandVirtual;
 static DXGKDDI_PREEMPTCOMMAND VioGpu3DPreemptCommand;
 static DXGKDDI_QUERYCURRENTFENCE VioGpu3DQueryCurrentFence;
 static DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3DSetVidPnSourceAddress;
+static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 VioGpu3DSetVidPnSourcePlanes;
+static DXGKDDI_UPDATEMONITORLINKINFO VioGpu3DUpdateMonitorLinkInfo;
 static DXGKDDI_COMMITVIDPN VioGpu3DCommitVidPn;
 static DXGKDDI_SETVIDPNSOURCEVISIBILITY VioGpu3DSetVidPnSourceVisibility;
 static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
@@ -101,9 +103,13 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 
     DRIVER_INITIALIZATION_DATA InitialData = {0};
 
-    // WDDM 2.0, the first with virtual addresses for the GPU, which the user-mode drivers need. Each version above asks
-    // for more: to be raised when something needs it.
-    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+    // WDDM 2.0 is the first with virtual addresses for the GPU, which the user-mode drivers need. What the versions
+    // above ask of a driver that claims none of their features was found in a driver before this one, not in the
+    // documentation:
+    // - from 2.3, DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3, which gets every flip (bugcheck 0xD1 without it);
+    // - from 2.4, DxgkDdiUpdateMonitorLinkInfo, without which the adapter does not start;
+    // - from 2.4, flips without VSync, which Windows takes as supported.
+    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_4;
 
     // The functions of viogpudo. Not its DxgkDdiPresentDisplayOnly, which only a display-only driver has.
     InitialData.DxgkDdiAddDevice = VioGpuDodAddDevice;
@@ -165,6 +171,8 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiPreemptCommand = VioGpu3DPreemptCommand;
     InitialData.DxgkDdiQueryCurrentFence = VioGpu3DQueryCurrentFence;
     InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
+    InitialData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = VioGpu3DSetVidPnSourcePlanes;
+    InitialData.DxgkDdiUpdateMonitorLinkInfo = VioGpu3DUpdateMonitorLinkInfo;
     InitialData.DxgkDdiCommitVidPn = VioGpu3DCommitVidPn;
     InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpu3DSetVidPnSourceVisibility;
     InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
@@ -384,6 +392,10 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
             }
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         case DXGKQAITYPE_64BITONLYCAPS:
+        // Clocks, temperature, fan: the host tells none. Refused, the Task Manager would show no engine at work.
+        case DXGKQAITYPE_NODEPERFDATA:
+        case DXGKQAITYPE_ADAPTERPERFDATA:
+        case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
             {
                 // None of them.
                 if (pOutput == NULL || Size == 0)
@@ -425,7 +437,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
     {
         DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
         // As DriverEntry declares.
-        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2;
+        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2_4;
         // Each process has its virtual addresses.
         pDriverCaps->MemoryManagementCaps.VirtualAddressingSupported = 1;
         pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
@@ -859,9 +871,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
     return IsWritten ? STATUS_SUCCESS : STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
 
-// Gives the VSync the address of the primary the source displays, which Windows expects in each one. It is where
-// Windows mapped the primary in the segment, until DxgkDdiSetVidPnSourceAddress names one: what to report before that
-// is not documented. Before the commit, which may start the VSync.
+// The source displays the primary from here on, where Windows mapped it in the segment, until a flip names another.
 static NTSTATUS APIENTRY VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter,
                                              _In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn)
 {
@@ -878,10 +888,6 @@ static NTSTATUS APIENTRY VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter,
                   pCommitVidPn->AffectedVidPnSourceId,
                   pCommitVidPn->hPrimaryAllocation,
                   Address.QuadPart));
-        if (Address.QuadPart != 0)
-        {
-            pAdapter->GetVSync()->SetSourceAddress(pCommitVidPn->AffectedVidPnSourceId, Address);
-        }
         pAdapter->GetScreen()->SetSourcePrimary(
             pCommitVidPn->AffectedVidPnSourceId,
             reinterpret_cast<CONST VioGpuAllocation *>(pCommitVidPn->hPrimaryAllocation));
@@ -1273,8 +1279,64 @@ static NTSTATUS APIENTRY VioGpu3DCalibrateGpuClock(_In_ CONST HANDLE,
     return STATUS_SUCCESS;
 }
 
-// At interrupt level, with FlipOnVSyncMmIo. VSync reports the new address once the host shows what is there, as the one
-// before may be used again from then on.
+// The link to the monitor. A scanout has none: no HDR, no wide colors, no dithering.
+#pragma code_seg(push)
+#pragma code_seg("PAGE")
+static NTSTATUS APIENTRY VioGpu3DUpdateMonitorLinkInfo(_In_ CONST HANDLE,
+                                                       _Inout_ DXGKARG_UPDATEMONITORLINKINFO *pUpdate)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s target %u\n", __FUNCTION__, pUpdate->VideoPresentTargetId));
+    pUpdate->MonitorLinkInfo.Capabilities.Value = 0;
+    RtlZeroMemory(&pUpdate->MonitorLinkInfo.DitheringSupport, sizeof(pUpdate->MonitorLinkInfo.DitheringSupport));
+    return STATUS_SUCCESS;
+}
+#pragma code_seg(pop)
+
+// The flips, at interrupt level. The desktop is the only plane: no other is claimed. VSync reports the number of the
+// flip once the host shows the primary, as the one before may be used again from then on.
+static NTSTATUS APIENTRY
+VioGpu3DSetVidPnSourcePlanes(_In_ CONST HANDLE hAdapter,
+                             _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *pSet)
+{
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    pSet->OutputFlags.Value = 0;
+    for (UINT i = 0; i < pSet->PlaneCount; i++)
+    {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3 *pPlane = pSet->ppPlanes[i];
+        pPlane->OutputFlags.Value = 0;
+        // Windows turns the plane off when the primary goes away. The source keeps what it shows until the next flip,
+        // as one that is not visible does, and the flip counts as done: there is nothing to wait for.
+        PHYSICAL_ADDRESS Address = {};
+        PHYSICAL_ADDRESS Given = {};
+        if (pPlane->InputFlags.Enabled && pPlane->ContextCount != 0 && pPlane->ppContextData[0]->hAllocation != NULL)
+        {
+            Given = pPlane->ppContextData[0]->SegmentAddress;
+            Address = reinterpret_cast<VioGpuAllocation *>(pPlane->ppContextData[0]->hAllocation)->GetAddress();
+            if (Address.QuadPart == 0)
+            {
+                // Windows may name it before its memory is there.
+                Address = Given;
+            }
+        }
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s source %u, plane %u, flip %I64u, flags 0x%X, at 0x%I64X, given 0x%I64X\n",
+                  __FUNCTION__,
+                  pSet->VidPnSourceId,
+                  pPlane->LayerIndex,
+                  pPlane->PresentId,
+                  pPlane->InputFlags.Value,
+                  Address.QuadPart,
+                  Given.QuadPart));
+        if (pPlane->LayerIndex == 0 && pAdapter != NULL)
+        {
+            pAdapter->GetScreen()->SetSourceAddress(pSet->VidPnSourceId, Address, pPlane->PresentId);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+// The same without planes nor numbers. Windows is not expected to use it from WDDM 2.3 on.
 static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
                                                        _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
@@ -1288,7 +1350,8 @@ static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapte
     if (pAdapter != NULL)
     {
         pAdapter->GetScreen()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
-                                                pSetVidPnSourceAddress->PrimaryAddress);
+                                                pSetVidPnSourceAddress->PrimaryAddress,
+                                                0);
     }
     return STATUS_SUCCESS;
 }

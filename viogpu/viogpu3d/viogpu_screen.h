@@ -57,8 +57,9 @@ class VioGpuScreen : public VioGpuComponent
     void SetPages(_Inout_ VioGpuAllocation *pSurface, PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl);
     void ClearPages(_Inout_ VioGpuAllocation *pSurface, BOOLEAN Destroyed);
 
-    // The address, in the segment, of the primary a source scans out from now on. At any IRQL.
-    void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address);
+    // The address, in the segment, of the primary a source scans out from now on, 0 for the one it has, and the number
+    // of the flip, 0 for none: VSync reports it once the host shows that primary. At any IRQL.
+    void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address, ULONGLONG PresentId);
     // The same for a primary that Windows has not mapped yet: from when it does. At PASSIVE_LEVEL.
     void SetSourcePrimary(UINT SourceId, _In_ CONST VioGpuAllocation *pPrimary);
     // To be shown whole again, a source or all (D3DDDI_ID_ALL). At any IRQL.
@@ -81,10 +82,10 @@ class VioGpuScreen : public VioGpuComponent
     // There is something to show, or the thread is to end. Set through the DPC from above DISPATCH_LEVEL.
     KEVENT m_Work;
     KDPC m_WakeDpc;
-    // Per source, its primary, 0 for none, the last address that Windows named, and a bit when VSync is to report that
-    // one, and when the source is to be shown whole.
+    // Per source, its primary, 0 for none, the number of the last flip, and a bit when VSync is to report that one, and
+    // when the source is to be shown whole.
     volatile LONG64 m_Address[MAX_VIEWS];
-    volatile LONG64 m_NamedAddress[MAX_VIEWS];
+    volatile LONG64 m_PresentId[MAX_VIEWS];
     volatile LONG m_Named;
     volatile LONG m_Whole;
     // Per source, what changed, empty for nothing, under the lock.

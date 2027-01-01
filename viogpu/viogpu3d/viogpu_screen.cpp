@@ -53,7 +53,7 @@ void VioGpuScreen::Init(_In_ VioGpuAdapter *pAdapter)
     for (UINT i = 0; i < MAX_VIEWS; i++)
     {
         m_Address[i] = 0;
-        m_NamedAddress[i] = 0;
+        m_PresentId[i] = 0;
         m_Shown[i] = 0;
         m_pLeft[i] = NULL;
     }
@@ -158,7 +158,6 @@ void VioGpuScreen::SetPages(_Inout_ VioGpuAllocation *pSurface, PHYSICAL_ADDRESS
             // Unless Windows named another one meanwhile.
             if (InterlockedCompareExchange64(&m_Address[SourceId], Address.QuadPart, 0) == 0)
             {
-                InterlockedExchange64(&m_NamedAddress[SourceId], Address.QuadPart);
                 InterlockedOr(&m_Named, (LONG)(1UL << SourceId));
             }
             m_pLeft[SourceId] = NULL;
@@ -216,7 +215,7 @@ void VioGpuScreen::SetSourcePrimary(UINT SourceId, _In_ CONST VioGpuAllocation *
     KeReleaseGuardedMutex(&m_Mutex);
     if (Address.QuadPart != 0)
     {
-        SetSourceAddress(SourceId, Address);
+        SetSourceAddress(SourceId, Address, 0);
     }
 }
 
@@ -373,12 +372,19 @@ void VioGpuScreen::Wake(_In_ KDPC *, _In_opt_ PVOID Context, _In_opt_ PVOID, _In
     KeSetEvent(&reinterpret_cast<VioGpuScreen *>(Context)->m_Work, IO_NO_INCREMENT, FALSE);
 }
 
-void VioGpuScreen::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address)
+void VioGpuScreen::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address, ULONGLONG PresentId)
 {
     if (SourceId < MAX_VIEWS)
     {
-        InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
-        InterlockedExchange64(&m_NamedAddress[SourceId], Address.QuadPart);
+        // In this order: the thread that finds the number finds the address too, or a later one.
+        if (Address.QuadPart != 0)
+        {
+            InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
+        }
+        if (PresentId != 0)
+        {
+            InterlockedExchange64(&m_PresentId[SourceId], (LONG64)PresentId);
+        }
         InterlockedOr(&m_Named, (LONG)(1UL << SourceId));
         KeInsertQueueDpc(&m_WakeDpc, NULL, NULL);
     }
@@ -419,7 +425,7 @@ void VioGpuScreen::Changed(PHYSICAL_ADDRESS Address, _In_ CONST RECT *pRect)
 }
 
 // What changes while the device is closed is not kept: all is shown again when it opens. Whatever comes of it, VSync
-// reports the address that Windows named, or Windows would wait for it, and reset the adapter.
+// reports the last flip, or Windows would wait for it, and reset the adapter.
 void VioGpuScreen::Run(void)
 {
     for (;;)
@@ -431,11 +437,11 @@ void VioGpuScreen::Run(void)
         }
         LONG Named = InterlockedExchange(&m_Named, 0);
         LONG Whole = InterlockedExchange(&m_Whole, 0);
-        // Before what is shown is read: an address named later is reported the next time.
+        // Before what is shown is read: a flip that comes later is reported the next time.
         LONG64 Reports[MAX_VIEWS];
         for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
         {
-            Reports[SourceId] = InterlockedCompareExchange64(&m_NamedAddress[SourceId], 0, 0);
+            Reports[SourceId] = InterlockedCompareExchange64(&m_PresentId[SourceId], 0, 0);
         }
         RECT Dirty[MAX_VIEWS];
         KIRQL OldIrql;
@@ -459,9 +465,7 @@ void VioGpuScreen::Run(void)
             if (IsNamed)
             {
                 // Even when the surface has left it since.
-                PHYSICAL_ADDRESS Reported;
-                Reported.QuadPart = Reports[SourceId];
-                m_pAdapter->GetVSync()->SetSourceAddress(SourceId, Reported);
+                m_pAdapter->GetVSync()->SetSourcePresentId(SourceId, Reports[SourceId]);
             }
         }
         KeReleaseGuardedMutex(&m_Mutex);
