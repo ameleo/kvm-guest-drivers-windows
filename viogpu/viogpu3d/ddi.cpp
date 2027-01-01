@@ -253,8 +253,11 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     }
     if (OwnSize != SharedSize)
     {
-        // And the end of it, where Windows chooses the places, and has the programs see them (D3DKMTLock2).
+        // And the end of it, where Windows chooses the places, and has the programs see them (D3DKMTLock2). Not said to
+        // be preserved: Windows then takes what is there to the memory of the guest before a sleep, which takes the
+        // shared memory away while the programs still run, and brings it back after.
         DXGK_SEGMENTDESCRIPTOR4 ByWindows = *pSegment;
+        ByWindows.Flags.PreservedDuringStandby = 0;
         ByWindows.BaseAddress.QuadPart += (LONGLONG)OwnSize;
         ByWindows.CpuTranslatedAddress.QuadPart += (LONGLONG)OwnSize;
         ByWindows.Size = (SIZE_T)(SharedSize - OwnSize);
