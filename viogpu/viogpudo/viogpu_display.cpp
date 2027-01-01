@@ -54,6 +54,7 @@ VioGpuDisplayController::VioGpuDisplayController(void)
         m_Sources[SourceId].ScanoutId = D3DDDI_ID_UNINITIALIZED;
         m_Sources[SourceId].ShownOn = D3DDDI_ID_UNINITIALIZED;
         m_Sources[SourceId].Visible = TRUE;
+        m_Sources[SourceId].ShowsImage = FALSE;
     }
     for (UINT ScanoutId = 0; ScanoutId < MAX_CHILDREN; ++ScanoutId)
     {
@@ -947,6 +948,7 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
         pSource->Height = Height;
     }
     pSource->Changing = FALSE;
+    pSource->ShowsImage = FALSE;
     Unlock();
     KeReleaseGuardedMutex(&m_FlipMutex);
 
@@ -988,6 +990,9 @@ void VioGpuDisplayController::SetVisible(UINT SourceId, BOOLEAN Visible)
     if (!Visible)
     {
         BlackOut(SourceId);
+#if defined(VIOGPU3D)
+        ShowOwn(SourceId);
+#endif
     }
 }
 
@@ -1113,10 +1118,95 @@ void VioGpuDisplayController::Close(void)
             m_Scanouts[ShownOn].SourceId = D3DDDI_ID_UNINITIALIZED;
         }
         pSource->ShownOn = D3DDDI_ID_UNINITIALIZED;
+        pSource->ShowsImage = FALSE;
         Unlock();
     }
     KeReleaseGuardedMutex(&m_FlipMutex);
 }
+
+#if defined(VIOGPU3D)
+// Shows an image of a program where the source's frame buffer is shown, and returns once the host has it: it no longer
+// reads the image before then. Nothing for a source that is hidden. The image has to have the size of the mode.
+NTSTATUS VioGpuDisplayController::ShowImage(UINT SourceId, _In_ CONST VIOGPU_IMAGE *pImage)
+{
+    PAGED_CODE();
+
+    if (SourceId >= GetSourceCount())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    VioGpuSource *pSource = &m_Sources[SourceId];
+    KeAcquireGuardedMutex(&m_FlipMutex);
+    LockShared();
+    UINT ScanoutId = pSource->ShownOn;
+    BOOLEAN visible = pSource->Visible;
+    BOOLEAN fits = pSource->pFrameBuffer != NULL && ScanoutId < GetScanoutCount() && pImage->Width == pSource->Width &&
+                   pImage->Height == pSource->Height;
+    Unlock();
+    NTSTATUS status = fits ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (fits && visible)
+    {
+        status = m_pAdapter->GetCommands()->SetScanoutBlob(ScanoutId,
+                                                           pImage->ResourceId,
+                                                           pImage->Format,
+                                                           pImage->Width,
+                                                           pImage->Height,
+                                                           pImage->Stride,
+                                                           TRUE,
+                                                           pImage->Offset);
+        if (NT_SUCCESS(status))
+        {
+            LockExclusive();
+            pSource->ShowsImage = TRUE;
+            Unlock();
+        }
+    }
+    KeReleaseGuardedMutex(&m_FlipMutex);
+    return status;
+}
+
+BOOLEAN VioGpuDisplayController::ShowsImage(UINT SourceId)
+{
+    PAGED_CODE();
+
+    if (SourceId >= GetSourceCount())
+    {
+        return FALSE;
+    }
+    LockShared();
+    BOOLEAN shows = m_Sources[SourceId].ShowsImage;
+    Unlock();
+    return shows;
+}
+
+// Shows the source's own frame buffer again, when an image of a program took its place.
+void VioGpuDisplayController::ShowOwn(UINT SourceId)
+{
+    PAGED_CODE();
+
+    if (SourceId >= GetSourceCount())
+    {
+        return;
+    }
+    VioGpuSource *pSource = &m_Sources[SourceId];
+    KeAcquireGuardedMutex(&m_FlipMutex);
+    LockShared();
+    VioGpuObj *pObj = pSource->pFrameBuffer;
+    UINT ScanoutId = pSource->ShownOn;
+    BOOLEAN shown = pSource->ShowsImage && pObj != NULL && ScanoutId < GetScanoutCount();
+    ULONG Width = pSource->Width;
+    ULONG Height = pSource->Height;
+    Unlock();
+    // Only a commit or Close takes the frame buffer, and both hold the mutex.
+    if (shown && NT_SUCCESS(ShowFrameBuffer(pObj, ScanoutId, Width, Height)))
+    {
+        LockExclusive();
+        pSource->ShowsImage = FALSE;
+        Unlock();
+    }
+    KeReleaseGuardedMutex(&m_FlipMutex);
+}
+#endif
 
 // Has the host show what a source's blob frame buffer holds now, by showing its other resource, which has the same
 // pages. There is no TRANSFER_TO_HOST_2D, which a blob resource does not need, and no RESOURCE_FLUSH, which makes the

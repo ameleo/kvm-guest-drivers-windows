@@ -93,7 +93,8 @@ class VioGpuCommands
                             UINT width,
                             UINT height,
                             UINT stride,
-                            BOOLEAN wait = FALSE);
+                            BOOLEAN wait = FALSE,
+                            UINT offset = 0);
 
     // The cursor ring.
     NTSTATUS UpdateCursor(UINT scanout, UINT res_id, INT x, INT y, UINT hot_x, UINT hot_y);

@@ -191,8 +191,10 @@ typedef struct _VIOGPU_BLOB_INFO
     ULONG offsets[4];
 } VIOGPU_BLOB_INFO;
 
-// The driver only uses the first two. The rest is for the one that opens it, and says what Direct3D and the host make
-// of the picture; no two drivers have to agree on it but those of the same protocol.
+// The driver uses blob_id and create_ctx_id, and tells Windows width, height and format. With primary, not 0, the image
+// is for the screen: ScanoutInfo says how the host reads it, in one plane of 32-bit pixels, a row after the other, as
+// VIRTIO_GPU_CMD_SET_SCANOUT_BLOB has no word for any other layout. It is refused when that does not fit in the memory.
+// The rest is for the one that opens it; no two drivers have to agree on it but those of the same protocol.
 typedef struct _VIOGPU_RESOURCE_SHARED_OPTIONS
 {
     ULONGLONG blob_id;

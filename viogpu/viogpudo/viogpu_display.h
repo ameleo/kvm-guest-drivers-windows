@@ -113,6 +113,8 @@ struct VioGpuSource
     BOOLEAN Visible;
     // A commit is changing the frame buffer: presents skip the source until the commit publishes it.
     BOOLEAN Changing;
+    // ShownOn shows an image of a program in place of the frame buffer (ShowImage), until a commit, or ShowOwn.
+    BOOLEAN ShowsImage;
     // The frame buffer shown on ScanoutId, or none: before the first commit, after one that failed, and once closed.
     VioGpuObj *pFrameBuffer;
 };
@@ -127,6 +129,19 @@ typedef struct _VIOGPU_SOURCE_STATE
     ULONG RefreshRate;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
 } VIOGPU_SOURCE_STATE, *PVIOGPU_SOURCE_STATE;
+
+#if defined(VIOGPU3D)
+// An image of a program for the screen, a blob resource of 32-bit pixels, a row after the other.
+typedef struct _VIOGPU_IMAGE
+{
+    UINT ResourceId;
+    UINT Width;
+    UINT Height;
+    UINT Format; // VIRTIO_GPU_FORMAT_*
+    UINT Stride;
+    UINT Offset;
+} VIOGPU_IMAGE;
+#endif
 
 // A part that follows what the controller commits: told after each commit, once the display lock is released, so that
 // it may take its own locks and call into dxgkrnl.
@@ -227,6 +242,11 @@ class VioGpuDisplayController : public VioGpuComponent
     void BlackOut(UINT SourceId);
     void GetSource(UINT SourceId, _Out_ PVIOGPU_SOURCE_VIEW pView);
     void DropFrameBuffers(void);
+#if defined(VIOGPU3D)
+    NTSTATUS ShowImage(UINT SourceId, _In_ CONST VIOGPU_IMAGE *pImage);
+    BOOLEAN ShowsImage(UINT SourceId);
+    void ShowOwn(UINT SourceId);
+#endif
 
   private:
     void LockShared(void);

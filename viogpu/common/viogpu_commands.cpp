@@ -682,7 +682,8 @@ NTSTATUS VioGpuCommands::SetScanoutBlob(UINT scan_id,
                                         UINT width,
                                         UINT height,
                                         UINT stride,
-                                        BOOLEAN wait)
+                                        BOOLEAN wait,
+                                        UINT offset)
 {
     PGPU_VBUFFER vbuf;
     PGPU_SET_SCANOUT_BLOB cmd = (PGPU_SET_SCANOUT_BLOB)AllocCmd(&vbuf, sizeof(*cmd));
@@ -701,6 +702,7 @@ NTSTATUS VioGpuCommands::SetScanoutBlob(UINT scan_id,
     cmd->height = height;
     cmd->format = format;
     cmd->strides[0] = stride;
+    cmd->offsets[0] = offset;
 
     return wait ? SendAndWait(m_pCtrl, vbuf, 0, NULL, 0) : Send(m_pCtrl, vbuf);
 }

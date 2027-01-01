@@ -36,8 +36,8 @@ class VioGpuAllocation;
 
 // Shows on each source what Windows draws itself: the surface that it made and that the source scans out, its primary.
 // The pixels are in the memory of the guest. What changes is copied to the frame buffer of the source, which the host
-// has, as viogpudo does with what Windows presents to it (VioGpuDisplayController::Present). A surface of a program is
-// not shown yet.
+// has, as viogpudo does with what Windows presents to it (VioGpuDisplayController::Present). When the primary is the
+// image of a program, the host has it already, and shows it itself, without a copy.
 //
 // A component of its adapter, with a thread: Windows names the primary at interrupt level, where nothing can be sent.
 // The changes that come while the thread is at work are shown together.
@@ -70,7 +70,9 @@ class VioGpuScreen : public VioGpuComponent
     static KSTART_ROUTINE ThreadRoutine;
     static KDEFERRED_ROUTINE Wake;
     void Run(void);
-    void Show(UINT SourceId, BOOLEAN Whole, RECT Rect);
+    NTSTATUS Show(UINT SourceId, LONG64 Address, BOOLEAN Whole, RECT Rect);
+    NTSTATUS ShowMemory(UINT SourceId, _In_ VioGpuAllocation *pImage);
+    VioGpuAllocation *Find(LONG64 Address);
 
     VioGpuAdapter *m_pAdapter;
     HANDLE m_hThread;
@@ -78,8 +80,10 @@ class VioGpuScreen : public VioGpuComponent
     // There is something to show, or the thread is to end. Set through the DPC from above DISPATCH_LEVEL.
     KEVENT m_Work;
     KDPC m_WakeDpc;
-    // Per source, its primary, 0 before any, and a bit when it is to be shown whole.
+    // Per source, its primary, 0 before any, and a bit when Windows named it, which VSync is to report, and when it is
+    // to be shown whole.
     volatile LONG64 m_Address[MAX_VIEWS];
+    volatile LONG m_Named;
     volatile LONG m_Whole;
     // Per source, what changed, empty for nothing, under the lock.
     KSPIN_LOCK m_Lock;
@@ -89,4 +93,6 @@ class VioGpuScreen : public VioGpuComponent
     KGUARDED_MUTEX m_Mutex;
     LIST_ENTRY m_Surfaces;
     BOOLEAN m_IsOpen;
+    // Per source, the address of what it shows, 0 for nothing. Under the mutex.
+    LONG64 m_Shown[MAX_VIEWS];
 };

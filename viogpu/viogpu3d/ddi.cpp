@@ -775,7 +775,7 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
         VioGpuAllocation *pFlipped = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("3D: %s flip to %p, flags 0x%X\n", __FUNCTION__, pFlipped, pPresent->Flags.Value));
-        return pFlipped != NULL && pFlipped->IsSurface() ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        return pFlipped != NULL && pFlipped->IsForScreen() ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
     }
 
     if (!pContext->IsSystem)
@@ -1039,7 +1039,8 @@ static NTSTATUS APIENTRY VioGpu3DCalibrateGpuClock(_In_ CONST HANDLE,
     return STATUS_SUCCESS;
 }
 
-// At interrupt level, with FlipOnVSyncMmIo. The next VSync reports the new address.
+// At interrupt level, with FlipOnVSyncMmIo. VSync reports the new address once the host shows what is there, as the one
+// before may be used again from then on.
 static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
                                                        _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
@@ -1051,8 +1052,6 @@ static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapte
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter != NULL)
     {
-        pAdapter->GetVSync()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
-                                               pSetVidPnSourceAddress->PrimaryAddress);
         pAdapter->GetScreen()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
                                                 pSetVidPnSourceAddress->PrimaryAddress);
     }

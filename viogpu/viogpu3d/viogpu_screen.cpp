@@ -53,7 +53,9 @@ void VioGpuScreen::Init(_In_ VioGpuAdapter *pAdapter)
     for (UINT i = 0; i < MAX_VIEWS; i++)
     {
         m_Address[i] = 0;
+        m_Shown[i] = 0;
     }
+    m_Named = 0;
     m_Whole = 0;
     KeInitializeSpinLock(&m_Lock);
     RtlZeroMemory(m_Dirty, sizeof(m_Dirty));
@@ -115,6 +117,7 @@ void VioGpuScreen::Close(void)
     PAGED_CODE();
     KeAcquireGuardedMutex(&m_Mutex);
     m_IsOpen = FALSE;
+    RtlZeroMemory(m_Shown, sizeof(m_Shown));
     KeReleaseGuardedMutex(&m_Mutex);
 }
 
@@ -148,6 +151,19 @@ void VioGpuScreen::ClearPages(_Inout_ VioGpuAllocation *pSurface)
     KeAcquireGuardedMutex(&m_Mutex);
     RemoveEntryList(&pSurface->m_Entry);
     InitializeListHead(&pSurface->m_Entry);
+    for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
+    {
+        if (m_Shown[SourceId] != 0 && m_Shown[SourceId] == pSurface->GetAddress().QuadPart)
+        {
+            m_Shown[SourceId] = 0;
+            if (m_IsOpen && !pSurface->IsSurface())
+            {
+                // Windows is not expected to take away what a source still scans out.
+                DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p is on source %u\n", __FUNCTION__, pSurface, SourceId));
+                m_pAdapter->GetController()->ShowOwn(SourceId);
+            }
+        }
+    }
     pSurface->ClearPages();
     KeReleaseGuardedMutex(&m_Mutex);
 }
@@ -159,27 +175,66 @@ void VioGpuScreen::ThreadRoutine(_In_ PVOID Context)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-// Sends what changed on the primary of a source. Under the mutex.
-void VioGpuScreen::Show(UINT SourceId, BOOLEAN Whole, RECT Rect)
+// The surface or the image that Windows has at an address of the segment. Under the mutex.
+VioGpuAllocation *VioGpuScreen::Find(LONG64 Address)
 {
     PAGED_CODE();
 
-    LONG64 Address = InterlockedCompareExchange64(&m_Address[SourceId], 0, 0);
-    VioGpuAllocation *pPrimary = NULL;
     for (LIST_ENTRY *pEntry = m_Surfaces.Flink; Address != 0 && pEntry != &m_Surfaces; pEntry = pEntry->Flink)
     {
         VioGpuAllocation *pSurface = CONTAINING_RECORD(pEntry, VioGpuAllocation, m_Entry);
         if (pSurface->GetAddress().QuadPart == Address)
         {
-            pPrimary = pSurface;
-            break;
+            return pSurface;
         }
+    }
+    return NULL;
+}
+
+NTSTATUS VioGpuScreen::ShowMemory(UINT SourceId, _In_ VioGpuAllocation *pImage)
+{
+    PAGED_CODE();
+
+    CONST VIOGPU_MEMORY *pMemory = pImage->GetMemory();
+    if (!pMemory->Picture.IsPrimary || pMemory->ResourceId == 0 || !m_pAdapter->GetHost3D()->IsThere(pMemory->Epoch))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    VIOGPU_IMAGE Image;
+    Image.ResourceId = pMemory->ResourceId;
+    Image.Width = pMemory->Picture.Width;
+    Image.Height = pMemory->Picture.Height;
+    Image.Format = pMemory->Picture.HostFormat;
+    Image.Stride = pMemory->Picture.Stride;
+    Image.Offset = pMemory->Picture.Offset;
+    NTSTATUS Status = m_pAdapter->GetController()->ShowImage(SourceId, &Image);
+    DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+             ("3D: %s source %u, %p, resource %u, %ux%u, status 0x%X\n",
+              __FUNCTION__,
+              SourceId,
+              pImage,
+              Image.ResourceId,
+              Image.Width,
+              Image.Height,
+              Status));
+    return Status;
+}
+
+// Sends what changed on the primary of a source. Under the mutex.
+NTSTATUS VioGpuScreen::Show(UINT SourceId, LONG64 Address, BOOLEAN Whole, RECT Rect)
+{
+    PAGED_CODE();
+
+    VioGpuAllocation *pPrimary = Find(Address);
+    if (pPrimary != NULL && !pPrimary->IsSurface())
+    {
+        return ShowMemory(SourceId, pPrimary);
     }
     PVOID pPixels = pPrimary != NULL ? pPrimary->Map() : NULL;
     if (pPixels == NULL)
     {
         DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s source %u: nothing at 0x%I64X\n", __FUNCTION__, SourceId, Address));
-        return;
+        return STATUS_NOT_FOUND;
     }
     CONST VIOGPU_SURFACE *pSurface = pPrimary->GetSurface();
     if (pSurface->Format != D3DDDIFMT_X8R8G8B8 && pSurface->Format != D3DDDIFMT_A8R8G8B8)
@@ -187,7 +242,7 @@ void VioGpuScreen::Show(UINT SourceId, BOOLEAN Whole, RECT Rect)
         // Not the order of the colors of the frame buffer, nor of any mode the driver offers.
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("3D: %s source %u: format %d not shown\n", __FUNCTION__, SourceId, pSurface->Format));
-        return;
+        return STATUS_NOT_SUPPORTED;
     }
     // The controller cuts it to the mode of the source, which may not be that of the primary for a while.
     Rect.left = Whole ? 0 : max(Rect.left, 0);
@@ -196,7 +251,7 @@ void VioGpuScreen::Show(UINT SourceId, BOOLEAN Whole, RECT Rect)
     Rect.bottom = Whole ? (LONG)pSurface->Height : min(Rect.bottom, (LONG)pSurface->Height);
     if (Rect.left >= Rect.right || Rect.top >= Rect.bottom)
     {
-        return;
+        return STATUS_SUCCESS;
     }
 
     DXGKARG_PRESENT_DISPLAYONLY Present = {};
@@ -217,6 +272,12 @@ void VioGpuScreen::Show(UINT SourceId, BOOLEAN Whole, RECT Rect)
               Rect.right,
               Rect.bottom,
               Status));
+    if (NT_SUCCESS(Status) && m_pAdapter->GetController()->ShowsImage(SourceId))
+    {
+        // After an image of a program: the frame buffer is up to date by now.
+        m_pAdapter->GetController()->ShowOwn(SourceId);
+    }
+    return Status;
 }
 
 #pragma code_seg(pop)
@@ -232,9 +293,11 @@ void VioGpuScreen::Wake(_In_ KDPC *, _In_opt_ PVOID Context, _In_opt_ PVOID, _In
 
 void VioGpuScreen::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address)
 {
-    if (SourceId < MAX_VIEWS && InterlockedExchange64(&m_Address[SourceId], Address.QuadPart) != Address.QuadPart)
+    if (SourceId < MAX_VIEWS)
     {
-        Refresh(SourceId);
+        InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
+        InterlockedOr(&m_Named, (LONG)(1UL << SourceId));
+        KeInsertQueueDpc(&m_WakeDpc, NULL, NULL);
     }
 }
 
@@ -272,7 +335,8 @@ void VioGpuScreen::Changed(PHYSICAL_ADDRESS Address, _In_ CONST RECT *pRect)
     }
 }
 
-// What changes while the device is closed is not kept: all is shown again when it opens.
+// What changes while the device is closed is not kept: all is shown again when it opens. Whatever comes of it, VSync
+// reports the address that Windows named, or Windows would wait for it, and reset the adapter.
 void VioGpuScreen::Run(void)
 {
     for (;;)
@@ -282,6 +346,7 @@ void VioGpuScreen::Run(void)
         {
             return;
         }
+        LONG Named = InterlockedExchange(&m_Named, 0);
         LONG Whole = InterlockedExchange(&m_Whole, 0);
         RECT Dirty[MAX_VIEWS];
         KIRQL OldIrql;
@@ -292,12 +357,21 @@ void VioGpuScreen::Run(void)
 
         KeAcquireGuardedMutex(&m_Mutex);
         UINT Count = m_IsOpen ? m_pAdapter->GetController()->GetSourceCount() : 0;
-        for (UINT SourceId = 0; SourceId < Count; SourceId++)
+        for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
         {
-            BOOLEAN IsWhole = (Whole & (1UL << SourceId)) != 0;
-            if (IsWhole || Dirty[SourceId].left < Dirty[SourceId].right)
+            LONG64 Address = InterlockedCompareExchange64(&m_Address[SourceId], 0, 0);
+            BOOLEAN IsNamed = (Named & (1UL << SourceId)) != 0;
+            BOOLEAN IsWhole = (Whole & (1UL << SourceId)) != 0 || (IsNamed && Address != m_Shown[SourceId]);
+            if (SourceId < Count && (IsWhole || IsNamed || Dirty[SourceId].left < Dirty[SourceId].right))
             {
-                Show(SourceId, IsWhole, Dirty[SourceId]);
+                NTSTATUS Status = Show(SourceId, Address, IsWhole, Dirty[SourceId]);
+                m_Shown[SourceId] = NT_SUCCESS(Status) ? Address : 0;
+            }
+            if (IsNamed)
+            {
+                PHYSICAL_ADDRESS Reported;
+                Reported.QuadPart = Address;
+                m_pAdapter->GetVSync()->SetSourceAddress(SourceId, Reported);
             }
         }
         KeReleaseGuardedMutex(&m_Mutex);

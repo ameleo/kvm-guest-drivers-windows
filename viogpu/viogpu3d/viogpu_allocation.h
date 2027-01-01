@@ -64,12 +64,26 @@ struct VIOGPU_SURFACE
     D3DDDI_RATIONAL RefreshRate;
 };
 
+// What a program says is in memory that it shares. Width is 0 when it does not say.
+struct VIOGPU_PICTURE
+{
+    UINT Width;
+    UINT Height;
+    D3DDDIFORMAT Format;
+    // For the screen: how the host reads it, checked against the size of the memory.
+    BOOLEAN IsPrimary;
+    UINT HostFormat; // VIRTIO_GPU_FORMAT_*
+    UINT Stride;
+    UINT Offset;
+};
+
 // Memory of a program. Its number on the host is 0 until a device with a context opens the allocation that it creates.
 struct VIOGPU_MEMORY
 {
     UINT Flags;
     ULONGLONG BlobId;
     ULONGLONG Size;
+    VIOGPU_PICTURE Picture;
     // Set once, by VioGpuHost3D::CreateMemory, before the allocation is known to the program.
     UINT ResourceId;
     LONG Epoch;
@@ -118,6 +132,11 @@ class VioGpuAllocation
     BOOLEAN IsSurface(void) const
     {
         return m_IsSurface;
+    }
+    // Windows may have a source scan it out.
+    BOOLEAN IsForScreen(void) const
+    {
+        return m_IsSurface || m_Memory.Picture.IsPrimary;
     }
     VIOGPU_MEMORY *GetMemory(void)
     {

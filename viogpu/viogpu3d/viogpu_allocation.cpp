@@ -35,6 +35,7 @@
 #include "viogpudo.h"
 #include "baseobj.h"
 #include "viogpu_allocation.h"
+#include <dxgiformat.h>
 
 #if !DBG
 #include "viogpu_allocation.tmh"
@@ -62,6 +63,11 @@ void VioGpuAllocation::SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG 
 
     ClearPages();
     m_Address = Address;
+    if (!m_IsSurface)
+    {
+        // The image of a program is on the host: nobody reads these pages.
+        return;
+    }
 
     SIZE_T Size = (SIZE_T)m_Surface.Pitch * m_Surface.Height;
     SIZE_T Offset = (SIZE_T)MdlOffset * PAGE_SIZE;
@@ -242,9 +248,81 @@ static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivate
            pRequest->CmdSize % sizeof(ULONG) == 0 && pRequest->CmdSize <= Size - sizeof(*pRequest);
 }
 
+// For what opens it with Direct3D, or presents it. Windows only asks for the formats of a screen.
+static D3DDDIFORMAT FormatOf(UINT DxgiFormat)
+{
+    PAGED_CODE();
+    switch (DxgiFormat)
+    {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return D3DDDIFMT_A8R8G8B8;
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            return D3DDDIFMT_X8R8G8B8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return D3DDDIFMT_A8B8G8R8;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return D3DDDIFMT_A2B10G10R10;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return D3DDDIFMT_A16B16G16R16F;
+        default:
+            return D3DDDIFMT_UNKNOWN;
+    }
+}
+
+// What a program says of an image it shares, of which nothing can be trusted. FALSE for an image for the screen that
+// the host could not read.
+static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOGPU_PICTURE *pPicture)
+{
+    PAGED_CODE();
+
+    CONST VIOGPU_RESOURCE_SHARED_OPTIONS *pShared = &pRequest->Shared;
+    RtlZeroMemory(pPicture, sizeof(*pPicture));
+    pPicture->Width = pShared->width;
+    pPicture->Height = pShared->height;
+    pPicture->Format = FormatOf(pShared->format);
+    if (pShared->primary == 0)
+    {
+        return TRUE;
+    }
+
+    CONST VIOGPU_BLOB_INFO *pInfo = &pShared->ScanoutInfo;
+    BOOLEAN IsFormatKnown = pInfo->format == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM ||
+                            pInfo->format == VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM ||
+                            pInfo->format == VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM ||
+                            pInfo->format == VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;
+    if (!IsFormatKnown || pInfo->width == 0 || pInfo->width > MAX_WIDTH_SIZE || pInfo->height == 0 ||
+        pInfo->height > MAX_HEIGHT_SIZE || pInfo->width != pShared->width || pInfo->height != pShared->height ||
+        pInfo->strides[0] < pInfo->width * SURFACE_BYTES_PER_PIXEL ||
+        pInfo->offsets[0] + (ULONGLONG)pInfo->strides[0] * pInfo->height > pRequest->Size)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: %ux%u, format %u, stride %u from %u, %I64u bytes\n",
+                  __FUNCTION__,
+                  pInfo->width,
+                  pInfo->height,
+                  pInfo->format,
+                  pInfo->strides[0],
+                  pInfo->offsets[0],
+                  pRequest->Size));
+        return FALSE;
+    }
+    pPicture->IsPrimary = TRUE;
+    pPicture->HostFormat = pInfo->format;
+    pPicture->Stride = pInfo->strides[0];
+    pPicture->Offset = pInfo->offsets[0];
+    return TRUE;
+}
+
 // Windows counts the memory of the programs in the segment shared with the host, but where it puts it there means
 // nothing: the driver chooses the place of what is looked at (VioGpuHost3D::MapMemory). So a program may not lock it (no
 // CpuVisible), which would show it the memory of another.
+//
+// An image for the screen has to be where the processor can read it (D3DDDI_ALLOCATIONINFO2): it is in the aperture
+// segment, as the surfaces of Windows. Its address there only names it, and nobody uses the pages Windows gives it:
+// they are lost until Windows itself handles this memory.
 static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
 {
     PAGED_CODE();
@@ -268,6 +346,10 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     Memory.Flags = IsShared ? VIOGPU_BLOB_FLAG_USE_SHAREABLE : Request.Blob.blob_flags;
     Memory.BlobId = IsShared ? Request.Shared.blob_id : Request.Blob.blob_id;
     Memory.Size = Request.Size;
+    if (IsShared && !ReadPicture(&Request, &Memory.Picture))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
     VioGpuAllocation *pAllocation = new (NonPagedPoolNx) VioGpuAllocation(&Memory);
     if (pAllocation == NULL)
     {
@@ -287,16 +369,29 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     pInfo->EvictionSegmentSet = 0;
     pInfo->PhysicalAdapterIndex = 0;
     pInfo->FlagsWddm2.Value = 0;
+    if (Memory.Picture.IsPrimary)
+    {
+        pInfo->PreferredSegment.SegmentId0 = 1;
+        pInfo->SupportedReadSegmentSet = 1;
+        pInfo->SupportedWriteSegmentSet = 1;
+        pInfo->EvictionSegmentSet = 1;
+        // So that Windows maps it in the segment, and it has an address.
+        pInfo->FlagsWddm2.CpuVisible = TRUE;
+        pInfo->FlagsWddm2.AccessedPhysically = TRUE;
+    }
     pInfo->pAllocationUsageHint = NULL;
     pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s %p, type %u, %I64u bytes, flags 0x%X, blob %I64u\n",
+             ("3D: %s %p, type %u, %I64u bytes, flags 0x%X, blob %I64u, %ux%u%s\n",
               __FUNCTION__,
               pAllocation,
               Request.Type,
               Memory.Size,
               Memory.Flags,
-              Memory.BlobId));
+              Memory.BlobId,
+              Memory.Picture.Width,
+              Memory.Picture.Height,
+              Memory.Picture.IsPrimary ? " for the screen" : ""));
     return STATUS_SUCCESS;
 }
 
@@ -396,6 +491,8 @@ NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter,
         VioGpuAllocation *pAllocation = reinterpret_cast<VioGpuAllocation *>(pDestroyAllocation->pAllocationList[i]);
         if (!pAllocation->IsSurface() && pAdapter != NULL)
         {
+            // First off the screen.
+            pAdapter->GetScreen()->ClearPages(pAllocation);
             pAdapter->GetHost3D()->DestroyMemory(pAllocation->GetMemory());
         }
         else if (pAdapter != NULL)
@@ -414,14 +511,16 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
     VioGpuAllocation *pAllocation = reinterpret_cast<VioGpuAllocation *>(pDescribeAllocation->hAllocation);
     CONST VIOGPU_SURFACE *pSurface = pAllocation->GetSurface();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, pAllocation));
-    if (!pAllocation->IsSurface())
+    CONST VIOGPU_PICTURE *pPicture = &pAllocation->GetMemory()->Picture;
+    BOOLEAN IsSurface = pAllocation->IsSurface();
+    if (!IsSurface && pPicture->Width == 0)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    pDescribeAllocation->Width = pSurface->Width;
-    pDescribeAllocation->Height = pSurface->Height;
-    pDescribeAllocation->Format = pSurface->Format;
+    pDescribeAllocation->Width = IsSurface ? pSurface->Width : pPicture->Width;
+    pDescribeAllocation->Height = IsSurface ? pSurface->Height : pPicture->Height;
+    pDescribeAllocation->Format = IsSurface ? pSurface->Format : pPicture->Format;
     // Not multisampled.
     pDescribeAllocation->MultisampleMethod.NumSamples = 0;
     pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0;
