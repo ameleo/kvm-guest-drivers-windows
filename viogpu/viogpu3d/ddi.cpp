@@ -208,6 +208,14 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         // One engine, and contexts (DxgkDdiCreateContext).
         pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
+        // The processor writes to a shared primary, and an aperture segment is not CPU visible: Windows refuses the
+        // primary unless it is backed by a section (the remarks of DXGK_SEGMENTFLAGS).
+        pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = 1;
+    }
+    else if (Status == STATUS_NOT_SUPPORTED)
+    {
+        // For a type it does not know: not one of the codes DXGKDDI_QUERYADAPTERINFO may return.
+        Status = STATUS_INVALID_PARAMETER;
     }
     // A type not answered yet may be the one Windows needs to go on.
     DbgPrint(TRACE_LEVEL_WARNING,
