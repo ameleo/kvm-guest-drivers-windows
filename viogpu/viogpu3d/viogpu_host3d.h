@@ -44,6 +44,15 @@ struct VIOGPU3D_DEVICE;
 struct VIOGPU_MEMORY;
 struct VIOGPU_OPEN_ALLOCATION;
 
+// VioGpuHost3D::OpenRows.
+struct VIOGPU_ROWS
+{
+    // The first pixel of the first row.
+    CONST UCHAR *pPixels;
+    PVOID pMapped;
+    SIZE_T MappedSize;
+};
+
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
 // (4). The driver gives the list to the programs as the host gave it, and knows none of them: the user-mode driver of a
 // protocol looks for its own.
@@ -94,6 +103,10 @@ class VioGpuHost3D : public VioGpuComponent
                   BOOLEAN ToGuest,
                   _In_reads_(PageCount) CONST PFN_NUMBER *pPages,
                   UINT PageCount);
+    // Shows Count rows of an image of a program to the processor, from First, while Windows has it in the shared
+    // memory. It stays there until CloseRows, which follows each success.
+    NTSTATUS OpenRows(_Inout_ VIOGPU_MEMORY *pMemory, UINT First, UINT Count, _Out_ VIOGPU_ROWS *pRows);
+    void CloseRows(_Inout_ VIOGPU_MEMORY *pMemory, _In_ CONST VIOGPU_ROWS *pRows);
     VioGpuPagingSpace *GetPagingSpace(void)
     {
         return &m_PagingSpace;

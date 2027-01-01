@@ -175,6 +175,7 @@ NTSTATUS APIENTRY VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE,
             Surface.Height = pData->pCreateSharedPrimarySurfaceData->Height;
             Surface.Format = pData->pCreateSharedPrimarySurfaceData->Format;
             Surface.RefreshRate = pData->pCreateSharedPrimarySurfaceData->RefreshRate;
+            Surface.IsPrimary = TRUE;
             break;
         case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
             Surface.Width = pData->pCreateShadowSurfaceData->Width;
@@ -281,8 +282,8 @@ static D3DDDIFORMAT FormatOf(UINT DxgiFormat)
     }
 }
 
-// What a program says of an image it shares, of which nothing can be trusted. FALSE for an image for the screen that
-// the host could not read.
+// What a program says of an image it shares, of which nothing can be trusted. FALSE for an image for the screen, or to
+// be copied, that could not be read.
 static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOGPU_PICTURE *pPicture)
 {
     PAGED_CODE();
@@ -318,7 +319,7 @@ static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOG
                   pRequest->Size));
         return FALSE;
     }
-    pPicture->IsPrimary = TRUE;
+    pPicture->IsPrimary = pShared->primary != VIOGPU_SHARED_TO_COPY;
     pPicture->HostFormat = pInfo->format;
     pPicture->Stride = pInfo->strides[0];
     pPicture->Offset = pInfo->offsets[0];
@@ -327,8 +328,8 @@ static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOG
 
 // What the processor may look at goes in segment 2, the memory shared with the host: the host shows it where Windows
 // puts it, and a program locks it. So does an image for the screen, which has to be where the processor can read it
-// (D3DDDI_ALLOCATIONINFO2), and which its address there names. The rest is in segment 3, where the place that Windows
-// gives means nothing: the host has its own.
+// (D3DDDI_ALLOCATIONINFO2), and which its address there names, and one that the engine copies. The rest is in segment
+// 3, where the place that Windows gives means nothing: the host has its own.
 static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
 {
     PAGED_CODE();
@@ -463,6 +464,8 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter,
         pInfo->FlagsWddm2.Value = 0;
         pInfo->FlagsWddm2.CpuVisible = TRUE;
         pInfo->FlagsWddm2.AccessedPhysically = TRUE;
+        // Windows reads the others with the processor, as the one it copies to a window after a present.
+        pInfo->FlagsWddm2.Cached = !Surface.IsPrimary;
         pInfo->pAllocationUsageHint = NULL;
         pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
 

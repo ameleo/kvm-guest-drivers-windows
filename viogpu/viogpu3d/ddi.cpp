@@ -899,13 +899,33 @@ static NTSTATUS APIENTRY VioGpu3DRender(_In_ CONST HANDLE, _Inout_ DXGKARG_RENDE
     return STATUS_INVALID_PARAMETER;
 }
 
-// The same bytes for the same colors, whether the fourth one is alpha or nothing.
-static BOOLEAN ArePixelsAlike(D3DDDIFORMAT First, D3DDDIFORMAT Second)
+// What a copy reads or writes. Every kind has 32-bit pixels, in one of two orders, whether the fourth byte is alpha or
+// nothing.
+struct PIXELS
+{
+    LONG Width;
+    LONG Height;
+    BOOLEAN IsBgr;
+};
+
+// FALSE for what the engine cannot read: memory of a program that is not an image described for that.
+static BOOLEAN GetPixels(_In_ VioGpuAllocation *pAllocation, _Out_ PIXELS *pPixels)
 {
     PAGED_CODE();
-    BOOLEAN FirstIsBgr = First == D3DDDIFMT_A8R8G8B8 || First == D3DDDIFMT_X8R8G8B8;
-    BOOLEAN SecondIsBgr = Second == D3DDDIFMT_A8R8G8B8 || Second == D3DDDIFMT_X8R8G8B8;
-    return FirstIsBgr == SecondIsBgr;
+    if (pAllocation->IsSurface())
+    {
+        CONST VIOGPU_SURFACE *pSurface = pAllocation->GetSurface();
+        pPixels->Width = (LONG)pSurface->Width;
+        pPixels->Height = (LONG)pSurface->Height;
+        pPixels->IsBgr = pSurface->Format == D3DDDIFMT_A8R8G8B8 || pSurface->Format == D3DDDIFMT_X8R8G8B8;
+        return TRUE;
+    }
+    CONST VIOGPU_PICTURE *pPicture = &pAllocation->GetMemory()->Picture;
+    pPixels->Width = (LONG)pPicture->Width;
+    pPixels->Height = (LONG)pPicture->Height;
+    pPixels->IsBgr = pPicture->HostFormat == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM ||
+                     pPicture->HostFormat == VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+    return pPicture->Stride != 0;
 }
 
 // Both lists are at the same place in DXGKARG_PRESENT. The documentation reserves pAllocationInfo for the system, but
@@ -939,14 +959,6 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
         return pFlipped != NULL && pFlipped->IsForScreen() ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
     }
 
-    if (!pContext->IsSystem)
-    {
-        // See VIOGPU_DMA_RECORD.
-        DbgPrint(TRACE_LEVEL_ERROR,
-                 ("3D: %s refused: from a program, flags 0x%X\n", __FUNCTION__, pPresent->Flags.Value));
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
     CONST RECT *pSrc = &pPresent->SrcRect;
     CONST RECT *pDst = &pPresent->DstRect;
     DXGK_PRESENTFLAGS Blt = {};
@@ -971,18 +983,18 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
 
     VioGpuAllocation *pSource = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
     VioGpuAllocation *pDestination = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_DESTINATION_INDEX);
-    if (pSource == NULL || pDestination == NULL || pSource == pDestination || !pSource->IsSurface() ||
-        !pDestination->IsSurface())
+    PIXELS From;
+    PIXELS To;
+    if (pSource == NULL || pDestination == NULL || pSource == pDestination || !pDestination->IsSurface() ||
+        !GetPixels(pSource, &From) || !GetPixels(pDestination, &To))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s refused: from %p to %p\n", __FUNCTION__, pSource, pDestination));
         return STATUS_INVALID_HANDLE;
     }
-    CONST VIOGPU_SURFACE *pFrom = pSource->GetSurface();
-    CONST VIOGPU_SURFACE *pTo = pDestination->GetSurface();
-    if (!ArePixelsAlike(pFrom->Format, pTo->Format))
+    if (From.IsBgr != To.IsBgr)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
-                 ("3D: %s refused: format %d to %d\n", __FUNCTION__, pFrom->Format, pTo->Format));
+                 ("3D: %s refused: the colors change, blue first %d to %d\n", __FUNCTION__, From.IsBgr, To.IsBgr));
         return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
     }
 
@@ -1014,8 +1026,8 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
     UINT Room = (pPresent->DmaSize - HeaderSize) / sizeof(RECT);
     LONG Left = max(max(pDst->left, 0), -pCopy->OffsetX);
     LONG Top = max(max(pDst->top, 0), -pCopy->OffsetY);
-    LONG Right = min(min(pDst->right, (LONG)pTo->Width), (LONG)pFrom->Width - pCopy->OffsetX);
-    LONG Bottom = min(min(pDst->bottom, (LONG)pTo->Height), (LONG)pFrom->Height - pCopy->OffsetY);
+    LONG Right = min(min(pDst->right, To.Width), From.Width - pCopy->OffsetX);
+    LONG Bottom = min(min(pDst->bottom, To.Height), From.Height - pCopy->OffsetY);
     UINT Part = pPresent->MultipassOffset;
     for (; Part < PartCount && pCopy->RectCount < Room; Part++)
     {
@@ -1144,6 +1156,14 @@ static BOOLEAN IsFromProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCom
            !reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pSubmitCommand->hContext)->IsSystem;
 }
 
+// What VioGpu3DPresent wrote for a program: Windows sets the flag for a buffer that DxgkDdiPresent made, and none of
+// the private data is then the program's.
+static BOOLEAN IsPresentOfProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+{
+    return pSubmitCommand->Flags.Present && !pSubmitCommand->Flags.NullRendering &&
+           pSubmitCommand->DmaBufferUmdPrivateDataSize == 0;
+}
+
 // The same for a context with virtual addresses, into the same queue.
 static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter,
                                                       _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
@@ -1160,10 +1180,16 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter
         return pAdapter->GetEngine()->SubmitProgram(reinterpret_cast<CONST VIOGPU3D_DEVICE *>(pContext->hDevice),
                                                     pSubmitCommand);
     }
-    VIOGPU_DMA_RECORD *pRecords = HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags)
+    VIOGPU_DMA_RECORD *pRecords = HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags) ||
+                                          IsPresentOfProgram(pSubmitCommand)
                                       ? (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData
                                       : NULL;
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s flags 0x%X\n", __FUNCTION__, pSubmitCommand->Flags.Value));
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s flags 0x%X, %u bytes of the program, records %d\n",
+              __FUNCTION__,
+              pSubmitCommand->Flags.Value,
+              pSubmitCommand->DmaBufferUmdPrivateDataSize,
+              pRecords != NULL));
     pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
                                   pSubmitCommand->NodeOrdinal,
                                   pSubmitCommand->EngineOrdinal,

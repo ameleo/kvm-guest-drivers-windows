@@ -628,6 +628,12 @@ MEMORY_CACHING_TYPE VioGpuHost3D::CacheOf(ULONG Info)
     }
 }
 
+static ULONG ProtectOf(MEMORY_CACHING_TYPE Cache, ULONG Access)
+{
+    PAGED_CODE();
+    return Access | (Cache == MmWriteCombined ? PAGE_WRITECOMBINE : Cache == MmNonCached ? PAGE_NOCACHE : 0);
+}
+
 // Reads memory that the processor does not cache: a line at a time, where a plain copy asks the device for each word.
 static void CopyFromDevice(_Out_writes_bytes_(Size) VOID *pTo, _In_reads_bytes_(Size) CONST VOID *pFrom, SIZE_T Size)
 {
@@ -692,6 +698,45 @@ static NTSTATUS CopyPages(_Inout_updates_bytes_(Count *PAGE_SIZE) UCHAR *pHost,
     return STATUS_SUCCESS;
 }
 
+NTSTATUS VioGpuHost3D::OpenRows(_Inout_ VIOGPU_MEMORY *pMemory, UINT First, UINT Count, _Out_ VIOGPU_ROWS *pRows)
+{
+    PAGED_CODE();
+
+    RtlZeroMemory(pRows, sizeof(*pRows));
+    CONST VIOGPU_PICTURE *pPicture = &pMemory->Picture;
+    if (Count == 0 || First >= pPicture->Height || Count > pPicture->Height - First)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // Within the memory (ReadPicture).
+    ULONGLONG Begin = pPicture->Offset + (ULONGLONG)First * pPicture->Stride;
+    ULONGLONG End = Begin + (ULONGLONG)Count * pPicture->Stride;
+    ExAcquireFastMutex(&pMemory->Lock);
+    if (pMemory->PlacedAt < 0 || pMemory->ResourceId == 0 || pMemory->Epoch != m_Epoch)
+    {
+        ExReleaseFastMutex(&pMemory->Lock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    PHYSICAL_ADDRESS Address = m_SharedAddress;
+    Address.QuadPart += pMemory->PlacedAt + (LONGLONG)(Begin - BYTE_OFFSET(Begin));
+    pRows->MappedSize = (SIZE_T)ROUND_TO_PAGES(End - Begin + BYTE_OFFSET(Begin));
+    pRows->pMapped = MmMapIoSpaceEx(Address, pRows->MappedSize, ProtectOf(pMemory->Cache, PAGE_READONLY));
+    if (pRows->pMapped == NULL)
+    {
+        ExReleaseFastMutex(&pMemory->Lock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    pRows->pPixels = (CONST UCHAR *)pRows->pMapped + BYTE_OFFSET(Begin);
+    return STATUS_SUCCESS;
+}
+
+void VioGpuHost3D::CloseRows(_Inout_ VIOGPU_MEMORY *pMemory, _In_ CONST VIOGPU_ROWS *pRows)
+{
+    PAGED_CODE();
+    MmUnmapIoSpace(pRows->pMapped, pRows->MappedSize);
+    ExReleaseFastMutex(&pMemory->Lock);
+}
+
 // Windows tells the eviction before the copy to the guest, and the place after the copy from it: the memory is nowhere
 // in both, but the place is its own, and the host shows it there for the time of the copy.
 void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
@@ -727,10 +772,7 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
     {
         PHYSICAL_ADDRESS Address = m_SharedAddress;
         Address.QuadPart += Place + (LONGLONG)Offset;
-        ULONG Protect = PAGE_READWRITE;
-        Protect |= pMemory->Cache == MmWriteCombined ? PAGE_WRITECOMBINE : 0;
-        Protect |= pMemory->Cache == MmNonCached ? PAGE_NOCACHE : 0;
-        PVOID pHost = MmMapIoSpaceEx(Address, (SIZE_T)Size, Protect);
+        PVOID pHost = MmMapIoSpaceEx(Address, (SIZE_T)Size, ProtectOf(pMemory->Cache, PAGE_READWRITE));
         if (pHost == NULL)
         {
             Status = STATUS_INSUFFICIENT_RESOURCES;

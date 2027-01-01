@@ -210,8 +210,43 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
 {
     PAGED_CODE();
 
-    CONST UCHAR *pSource = (CONST UCHAR *)pCopy->pSource->Map();
+    RECT All = {MAXLONG, MAXLONG, 0, 0};
+    for (UINT i = 0; i < pCopy->RectCount; i++)
+    {
+        CONST RECT *pRect = &pCopy->Rects[i];
+        All.left = min(All.left, pRect->left);
+        All.top = min(All.top, pRect->top);
+        All.right = max(All.right, pRect->right);
+        All.bottom = max(All.bottom, pRect->bottom);
+    }
+    if (pCopy->RectCount == 0)
+    {
+        return;
+    }
+
+    LARGE_INTEGER Frequency;
+    LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
+    // Before the memory of a program, whose lock CloseRows gives back.
     UCHAR *pDestination = (UCHAR *)pCopy->pDestination->Map();
+    BOOLEAN IsSurface = pCopy->pSource->IsSurface();
+    VIOGPU_MEMORY *pMemory = pCopy->pSource->GetMemory();
+    VIOGPU_ROWS Rows = {};
+    // The row that pSource is at, and how far the next one is.
+    LONG FirstRow = IsSurface ? 0 : All.top + pCopy->OffsetY;
+    SIZE_T SourcePitch = IsSurface ? pCopy->pSource->GetSurface()->Pitch : pMemory->Picture.Stride;
+    CONST UCHAR *pSource = NULL;
+    if (IsSurface)
+    {
+        pSource = (CONST UCHAR *)pCopy->pSource->Map();
+    }
+    else if (pDestination != NULL &&
+             NT_SUCCESS(m_pAdapter->GetHost3D()->OpenRows(pMemory,
+                                                          (UINT)FirstRow,
+                                                          (UINT)(All.bottom - All.top),
+                                                          &Rows)))
+    {
+        pSource = Rows.pPixels;
+    }
     if (pSource == NULL || pDestination == NULL)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
@@ -224,24 +259,16 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
         return;
     }
 
-    LARGE_INTEGER Frequency;
-    LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
-    SIZE_T SourcePitch = pCopy->pSource->GetSurface()->Pitch;
     SIZE_T DestinationPitch = pCopy->pDestination->GetSurface()->Pitch;
     ULONGLONG Bytes = 0;
-    RECT All = {MAXLONG, MAXLONG, 0, 0};
     for (UINT i = 0; i < pCopy->RectCount; i++)
     {
         CONST RECT *pRect = &pCopy->Rects[i];
         SIZE_T Width = (SIZE_T)(pRect->right - pRect->left) * SURFACE_BYTES_PER_PIXEL;
-        CONST UCHAR *pFrom = pSource + (SIZE_T)(pRect->top + pCopy->OffsetY) * SourcePitch +
+        CONST UCHAR *pFrom = pSource + (SIZE_T)(pRect->top + pCopy->OffsetY - FirstRow) * SourcePitch +
                              (SIZE_T)(pRect->left + pCopy->OffsetX) * SURFACE_BYTES_PER_PIXEL;
         UCHAR *pTo = pDestination + (SIZE_T)pRect->top * DestinationPitch +
                      (SIZE_T)pRect->left * SURFACE_BYTES_PER_PIXEL;
-        All.left = min(All.left, pRect->left);
-        All.top = min(All.top, pRect->top);
-        All.right = max(All.right, pRect->right);
-        All.bottom = max(All.bottom, pRect->bottom);
         for (LONG y = pRect->top; y < pRect->bottom; y++)
         {
             RtlCopyMemory(pTo, pFrom, Width);
@@ -250,14 +277,17 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
             Bytes += Width;
         }
     }
-    LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
-    if (pCopy->RectCount != 0)
+    if (!IsSurface)
     {
-        m_pAdapter->GetScreen()->Changed(pCopy->pDestination->GetAddress(), &All);
+        m_pAdapter->GetHost3D()->CloseRows(pMemory, &Rows);
     }
+    LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
+    m_pAdapter->GetScreen()->Changed(pCopy->pDestination->GetAddress(), &All);
+    CONST char *pFromWhat = IsSurface ? "a surface" : pMemory->Cache == MmCached ? "a program" : "uncached memory";
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s %u rectangles, %I64u bytes, %I64d us\n",
+             ("3D: %s from %s, %u rectangles, %I64u bytes, %I64d us\n",
               __FUNCTION__,
+              pFromWhat,
               pCopy->RectCount,
               Bytes,
               (End.QuadPart - Begin.QuadPart) * 1000000 / Frequency.QuadPart));

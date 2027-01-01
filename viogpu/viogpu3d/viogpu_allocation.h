@@ -62,6 +62,7 @@ struct VIOGPU_SURFACE
     D3DDDIFORMAT Format;
     // Of a primary; 0/0 for the others.
     D3DDDI_RATIONAL RefreshRate;
+    UINT IsPrimary;
 };
 
 // What a program says is in memory that it shares. Width is 0 when it does not say.
@@ -70,8 +71,9 @@ struct VIOGPU_PICTURE
     UINT Width;
     UINT Height;
     D3DDDIFORMAT Format;
-    // For the screen: how the host reads it, checked against the size of the memory.
+    // For the screen.
     BOOLEAN IsPrimary;
+    // For the screen or to be copied: how it is read, checked against the size of the memory. Else Stride is 0.
     UINT HostFormat; // VIRTIO_GPU_FORMAT_*
     UINT Stride;
     UINT Offset;

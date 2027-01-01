@@ -203,12 +203,19 @@ typedef struct _VIOGPU_BLOB_INFO
 // is for the screen: ScanoutInfo says how the host reads it, in one plane of 32-bit pixels, a row after the other, as
 // VIRTIO_GPU_CMD_SET_SCANOUT_BLOB has no word for any other layout. It is refused when that does not fit in the memory.
 // The driver adds VIOGPU_BLOB_FLAG_USE_MAPPABLE for the host, which has to be able to map the memory of blob_id.
+//
+// With VIOGPU_SHARED_TO_COPY in primary, the image is not for the screen, but is described and placed in the same way:
+// it may be the source of a present that copies (D3DKMTPresent with Blt). The processor does the copy, which is slow
+// unless the host has the image in system memory, and changes no color: what Windows copies to is B8G8R8X8. The image
+// has to be resident, as for a submission.
+#define VIOGPU_SHARED_FOR_SCREEN 1
+#define VIOGPU_SHARED_TO_COPY    2
 // The rest is for the one that opens it; no two drivers have to agree on it but those of the same protocol.
 typedef struct _VIOGPU_RESOURCE_SHARED_OPTIONS
 {
     ULONGLONG blob_id;
     ULONG create_ctx_id; // 0, or the context of the device that creates it
-    ULONG primary;
+    ULONG primary; // 0, or VIOGPU_SHARED_*
     VIOGPU_BLOB_INFO ScanoutInfo;
     ULONG width;
     ULONG height;

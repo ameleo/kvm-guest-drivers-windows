@@ -57,7 +57,8 @@ struct VIOGPU_COMMAND
     UINT Size;
 };
 
-// Copies rectangles from a surface to another of the same pixels. DxgkDdiPresent has checked them against both.
+// Copies rectangles from a surface, or an image of a program, to a surface of the same pixels. DxgkDdiPresent has
+// checked them against both.
 struct VIOGPU_COPY_COMMAND
 {
     VIOGPU_COMMAND Header;
@@ -89,8 +90,8 @@ struct VIOGPU_MEMORY_COMMAND
 // The private data of a DMA buffer, a record for each call that wrote to it: a submission gives the address of the
 // private data, but not one of the buffer that the processor can use. A record is good for one submission.
 //
-// It holds an address of the kernel, so only paging buffers and the contexts of Windows itself have records: a program
-// writes the private data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
+// It holds an address of the kernel, so only what the driver wrote has records: paging buffers, the contexts of Windows
+// itself, and the presents. A program writes the private data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
 #define VIOGPU_DMA_RECORD_MAGIC 0x414D4456 // 'VDMA'
 #define VIOGPU_DMA_RECORDS      16
 struct VIOGPU_DMA_RECORD
