@@ -126,7 +126,7 @@ void VioGpuEngine::Execute(_In_ JOB *pJob)
 }
 
 // However long the host takes: Windows decides when it is too long, and resets the engine. What the host refuses, or
-// does not get, as after a sleep, ends all the same: the other programs do not have to suffer a reset for it.
+// does not get, ends as an error of its program (Retire), and the engine goes on.
 void VioGpuEngine::StartOnHost(_In_ JOB *pJob)
 {
     PAGED_CODE();
@@ -427,6 +427,10 @@ BOOLEAN VioGpuEngine::Retire(void)
                       pJob->HostStatus,
                       (pJob->EndTime.QuadPart - pJob->BeginTime.QuadPart) * 1000000 / Frequency.QuadPart,
                       m_StartedCount));
+            if (!NT_SUCCESS(pJob->HostStatus))
+            {
+                pJob->Kind = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
+            }
         }
         // The surfaces first: Windows may take them back as soon as it knows.
         Hold(pJob, FALSE);
@@ -566,6 +570,22 @@ BOOLEAN VioGpuEngine::NotifyAtInterruptLevel(_In_opt_ PVOID Context)
         NotifyInterrupt.DmaCompleted.SubmissionFenceId = pJob->Fence;
         NotifyInterrupt.DmaCompleted.NodeOrdinal = pJob->NodeOrdinal;
         NotifyInterrupt.DmaCompleted.EngineOrdinal = pJob->EngineOrdinal;
+    }
+    else if (pJob->Kind == DXGK_INTERRUPT_DMA_PAGE_FAULTED)
+    {
+        // Not only for page faults: for any error that puts the device of the packet in error. Windows takes what was
+        // submitted before as completed, and the driver counts this one too. No flag: nothing has to be reset.
+        pThis->m_LastCompletedFence = (LONG)pJob->Fence;
+        NotifyInterrupt.DmaPageFaulted.FaultedFenceId = pJob->Fence;
+        NotifyInterrupt.DmaPageFaulted.FaultedPrimitiveAPISequenceNumber = DXGK_PRIMITIVE_API_SEQUENCE_NUMBER_UNKNOWN;
+        NotifyInterrupt.DmaPageFaulted.FaultedPipelineStage = DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
+        NotifyInterrupt.DmaPageFaulted.FaultedBindTableEntry = DXGK_BIND_TABLE_ENTRY_UNKNOWN;
+        NotifyInterrupt.DmaPageFaulted.FaultedVirtualAddress = D3DGPU_NULL;
+        NotifyInterrupt.DmaPageFaulted.NodeOrdinal = pJob->NodeOrdinal;
+        NotifyInterrupt.DmaPageFaulted.EngineOrdinal = pJob->EngineOrdinal;
+        // The low bits of the status, which tell it from the others.
+        NotifyInterrupt.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCodeReservedBit = 1;
+        NotifyInterrupt.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (UINT)pJob->HostStatus & MAXLONG;
     }
     else
     {

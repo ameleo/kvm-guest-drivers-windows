@@ -119,8 +119,9 @@ class VioGpuEngine : public VioGpuComponent
     {
         LIST_ENTRY Entry;
         VioGpuEngine *pEngine;
-        // DXGK_INTERRUPT_DMA_COMPLETED for a DMA buffer, DXGK_INTERRUPT_DMA_PREEMPTED for a preemption, which is
-        // answered when its turn comes: all that was submitted before has completed then.
+        // DXGK_INTERRUPT_DMA_COMPLETED for a DMA buffer, which becomes DXGK_INTERRUPT_DMA_PAGE_FAULTED when the host
+        // did not run it, and DXGK_INTERRUPT_DMA_PREEMPTED for a preemption, which is answered when its turn comes:
+        // all that was submitted before has completed then.
         DXGK_INTERRUPT_TYPE Kind;
         UINT Fence;
         UINT NodeOrdinal;
