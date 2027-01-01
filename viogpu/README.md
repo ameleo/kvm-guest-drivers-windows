@@ -15,7 +15,7 @@ several monitors, any size the client asks for, and pictures shown without a cop
 This branch, `viogpu-2d`, has three layers:
 
 1. virtio-win's `master`.
-2. Michael Malyshev's series ([@rucoder](https://github.com/rucoder)), under review upstream in
+2. Mikhail Malyshev's series ([@rucoder](https://github.com/rucoder)), under review upstream in
    [#1735](https://github.com/virtio-win/kvm-guest-drivers-windows/pull/1735). It restructures the driver and
    brings the monitors, their hot-plug, the EDID, the hardware cursor and the VSync. Most of what makes this
    driver work is his. The branch `viogpu-rucoder` holds his series alone.
@@ -45,6 +45,11 @@ history can be rewritten. The branch `viogpu-main` holds Ameleo's previous drive
 `viogpu3d` is built from the files of `viogpudo`, and adds what a full driver has: memory on the host, contexts,
 and commands that the host's GPU runs. It passes the commands on without reading them, so that it is not tied to
 a protocol of the host. Ameleo uses vDRM, where the guest runs the real driver of the GPU from Mesa.
+
+It owes much to two drivers that came before it: the `viogpu3d` of Max R ([@max8rr8](https://github.com/max8rr8)),
+in [#943](https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943), and the one of osy in
+[utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm), which builds on it. The language between the kernel
+driver and the user-mode ones is theirs. They are co-authors of the commits that follow their work.
 
 To install it with user-mode drivers, complete `viogpu3d.inf` before you make the catalog:
 
