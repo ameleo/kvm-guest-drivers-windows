@@ -424,6 +424,9 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
         pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
         pDriverCaps->FlipCaps.FlipOnVSyncMmIo = 1;
+        // Without VSync too, which every driver has to support: both are shown as soon as the host can. Without this
+        // one, Windows gives such a flip a DMA buffer, and the program may not write one (VioGpu3DPresent).
+        pDriverCaps->FlipCaps.FlipImmediateMmIo = 1;
         pDriverCaps->MaxQueuedFlipOnVSync = 1;
         // The processor writes to a shared primary, and an aperture segment is not CPU visible: Windows refuses the
         // primary unless it is backed by a section (the remarks of DXGK_SEGMENTFLAGS).
@@ -1050,10 +1053,11 @@ static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapte
                                                        _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s source %u at 0x%I64X\n",
+             ("3D: %s source %u at 0x%I64X, flags 0x%X\n",
               __FUNCTION__,
               pSetVidPnSourceAddress->VidPnSourceId,
-              pSetVidPnSourceAddress->PrimaryAddress.QuadPart));
+              pSetVidPnSourceAddress->PrimaryAddress.QuadPart,
+              pSetVidPnSourceAddress->Flags.Value));
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter != NULL)
     {
