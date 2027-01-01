@@ -132,8 +132,18 @@ struct VIOGPU3D_DEVICE
     LONG Epoch;
 };
 
-// A context of Windows, whose parent is the device. It is not one of the host.
+// A context Windows makes on a device. It is not one of the host.
 struct VIOGPU3D_CONTEXT
 {
     HANDLE hDevice;
+    // Of Windows itself, as the one that draws the desktop without a user-mode driver, and not of a program.
+    BOOLEAN IsSystem;
+    // It works with virtual addresses: what it presents is described by DXGK_PRESENTALLOCATIONINFO.
+    BOOLEAN IsVirtual;
+};
+
+// A process that uses the adapter. Its virtual addresses are kept by Windows only: nothing reads them yet.
+struct VIOGPU3D_PROCESS
+{
+    HANDLE hDxgkProcess;
 };

@@ -97,7 +97,7 @@ void VioGpuEngine::Execute(_In_ CONST JOB *pJob)
 
     for (UINT i = 0; i < pJob->RecordCount; i++)
     {
-        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->pRecords[i].pCommands;
+        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->Records[i].pCommands;
         switch (pCommand->Type)
         {
             case VIOGPU_COMMAND_COPY:
@@ -168,7 +168,7 @@ void VioGpuEngine::Hold(_In_ CONST JOB *pJob, BOOLEAN Held)
 {
     for (UINT i = 0; i < pJob->RecordCount; i++)
     {
-        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->pRecords[i].pCommands;
+        CONST VIOGPU_COMMAND *pCommand = (CONST VIOGPU_COMMAND *)pJob->Records[i].pCommands;
         if (pCommand->Type == VIOGPU_COMMAND_COPY)
         {
             CONST VIOGPU_COPY_COMMAND *pCopy = (CONST VIOGPU_COPY_COMMAND *)pCommand;
@@ -191,40 +191,34 @@ void VioGpuEngine::Queue(_In_ JOB *pJob)
 
 // DxgkDdiSubmitCommand may not fail. Without memory for the job its fence never completes: Windows then finds the
 // engine hung and resets it (Reset).
-void VioGpuEngine::Submit(_In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand)
+void VioGpuEngine::Submit(UINT Fence,
+                          UINT NodeOrdinal,
+                          UINT EngineOrdinal,
+                          _Inout_updates_bytes_opt_(Size) VIOGPU_DMA_RECORD *pRecords,
+                          UINT Size)
 {
     JOB *pJob = new (NonPagedPoolNx) JOB;
     if (pJob == NULL)
     {
-        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, pSubmitCommand->SubmissionFenceId));
+        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, Fence));
         return;
     }
     pJob->Kind = DXGK_INTERRUPT_DMA_COMPLETED;
-    pJob->Fence = pSubmitCommand->SubmissionFenceId;
-    pJob->NodeOrdinal = pSubmitCommand->NodeOrdinal;
-    pJob->EngineOrdinal = pSubmitCommand->EngineOrdinal;
-    pJob->pRecords = NULL;
+    pJob->Fence = Fence;
+    pJob->NodeOrdinal = NodeOrdinal;
+    pJob->EngineOrdinal = EngineOrdinal;
     pJob->RecordCount = 0;
-
-    // A paging buffer has no private data, and nothing to run.
-    UINT Begin = pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset;
-    UINT End = pSubmitCommand->DmaBufferPrivateDataSubmissionEndOffset;
-    if (pSubmitCommand->pDmaBufferPrivateData != NULL && !pSubmitCommand->Flags.Paging && Begin < End &&
-        End <= pSubmitCommand->DmaBufferPrivateDataSize)
+    if (pRecords != NULL)
     {
-        pJob->pRecords = (CONST VIOGPU_DMA_RECORD *)((CONST UCHAR *)pSubmitCommand->pDmaBufferPrivateData + Begin);
-        while (pJob->RecordCount < (End - Begin) / sizeof(VIOGPU_DMA_RECORD) &&
-               pJob->pRecords[pJob->RecordCount].Magic == VIOGPU_DMA_RECORD_MAGIC)
+        // Each record is used up: Windows uses the buffer again, maybe for something that writes none.
+        UINT Count = min(Size / (UINT)sizeof(*pRecords), (UINT)VIOGPU_DMA_RECORDS);
+        for (UINT i = 0; i < Count && pRecords[i].Magic == VIOGPU_DMA_RECORD_MAGIC; i++)
         {
-            pJob->RecordCount++;
+            pJob->Records[pJob->RecordCount++] = pRecords[i];
+            pRecords[i].Magic = 0;
         }
     }
-    DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s fence %u, flags 0x%X, %u commands\n",
-              __FUNCTION__,
-              pJob->Fence,
-              pSubmitCommand->Flags.Value,
-              pJob->RecordCount));
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s fence %u, %u commands\n", __FUNCTION__, Fence, pJob->RecordCount));
     Queue(pJob);
 }
 
@@ -240,7 +234,6 @@ void VioGpuEngine::Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
     pJob->Fence = pPreemptCommand->PreemptionFenceId;
     pJob->NodeOrdinal = pPreemptCommand->NodeOrdinal;
     pJob->EngineOrdinal = pPreemptCommand->EngineOrdinal;
-    pJob->pRecords = NULL;
     pJob->RecordCount = 0;
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s fence %u\n", __FUNCTION__, pJob->Fence));
     Queue(pJob);

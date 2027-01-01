@@ -53,6 +53,11 @@ static DXGKDDI_QUERYADAPTERINFO VioGpu3DQueryAdapterInfo;
 static DXGKDDI_ESCAPE VioGpu3DEscape;
 static DXGKDDI_CREATEDEVICE VioGpu3DCreateDevice;
 static DXGKDDI_DESTROYDEVICE VioGpu3DDestroyDevice;
+static DXGKDDI_CREATEPROCESS VioGpu3DCreateProcess;
+static DXGKDDI_DESTROYPROCESS VioGpu3DDestroyProcess;
+static DXGKDDI_GETROOTPAGETABLESIZE VioGpu3DGetRootPageTableSize;
+static DXGKDDI_SETROOTPAGETABLE VioGpu3DSetRootPageTable;
+static DXGKDDI_GETNODEMETADATA VioGpu3DGetNodeMetadata;
 static DXGKDDI_CREATECONTEXT VioGpu3DCreateContext;
 static DXGKDDI_DESTROYCONTEXT VioGpu3DDestroyContext;
 static DXGKDDI_ACQUIRESWIZZLINGRANGE VioGpu3DAcquireSwizzlingRange;
@@ -62,6 +67,7 @@ static DXGKDDI_RENDER VioGpu3DRender;
 static DXGKDDI_PRESENT VioGpu3DPresent;
 static DXGKDDI_PATCH VioGpu3DPatch;
 static DXGKDDI_SUBMITCOMMAND VioGpu3DSubmitCommand;
+static DXGKDDI_SUBMITCOMMANDVIRTUAL VioGpu3DSubmitCommandVirtual;
 static DXGKDDI_PREEMPTCOMMAND VioGpu3DPreemptCommand;
 static DXGKDDI_QUERYCURRENTFENCE VioGpu3DQueryCurrentFence;
 static DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3DSetVidPnSourceAddress;
@@ -71,7 +77,6 @@ static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
-#define APERTURE_SEGMENT_ID      1
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
 #define APERTURE_SEGMENT_SIZE    0x40000000LL
 // The memory shared with the host, after it. The address is the driver's choice too.
@@ -92,8 +97,9 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 
     DRIVER_INITIALIZATION_DATA InitialData = {0};
 
-    // The version viogpudo declares: only what differs between the two kinds of driver changes here.
-    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
+    // WDDM 2.0, the first with virtual addresses for the GPU, which the user-mode drivers need. Each version above asks
+    // for more: to be raised when something needs it.
+    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
 
     // The functions of viogpudo. Not its DxgkDdiPresentDisplayOnly, which only a display-only driver has.
     InitialData.DxgkDdiAddDevice = VioGpuDodAddDevice;
@@ -129,6 +135,11 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiEscape = VioGpu3DEscape;
     InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
     InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
+    InitialData.DxgkDdiCreateProcess = VioGpu3DCreateProcess;
+    InitialData.DxgkDdiDestroyProcess = VioGpu3DDestroyProcess;
+    InitialData.DxgkDdiGetRootPageTableSize = VioGpu3DGetRootPageTableSize;
+    InitialData.DxgkDdiSetRootPageTable = VioGpu3DSetRootPageTable;
+    InitialData.DxgkDdiGetNodeMetadata = VioGpu3DGetNodeMetadata;
     InitialData.DxgkDdiCreateContext = VioGpu3DCreateContext;
     InitialData.DxgkDdiDestroyContext = VioGpu3DDestroyContext;
     InitialData.DxgkDdiCreateAllocation = VioGpu3DCreateAllocation;
@@ -144,6 +155,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiPresent = VioGpu3DPresent;
     InitialData.DxgkDdiPatch = VioGpu3DPatch;
     InitialData.DxgkDdiSubmitCommand = VioGpu3DSubmitCommand;
+    InitialData.DxgkDdiSubmitCommandVirtual = VioGpu3DSubmitCommandVirtual;
     InitialData.DxgkDdiPreemptCommand = VioGpu3DPreemptCommand;
     InitialData.DxgkDdiQueryCurrentFence = VioGpu3DQueryCurrentFence;
     InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
@@ -177,13 +189,15 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
 {
     PAGED_CODE();
 
-    if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3))
+    if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT4))
     {
-        return STATUS_BUFFER_TOO_SMALL;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    DXGK_QUERYSEGMENTOUT3 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT3 *)pQueryAdapterInfo->pOutputData;
-    DXGK_SEGMENTDESCRIPTOR3 *pSegment = pSegmentInfo->pSegmentDescriptor;
+    // Without descriptors on the first call, whose number is then 0.
+    DXGK_QUERYSEGMENTOUT4 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT4 *)pQueryAdapterInfo->pOutputData;
+    BYTE *pSegments = pSegmentInfo->NbSegment != 0 ? pSegmentInfo->pSegmentDescriptor : NULL;
+    DXGK_SEGMENTDESCRIPTOR4 *pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)pSegments;
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %s\n", __FUNCTION__, pSegment == NULL ? "how many" : "which"));
 
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
@@ -193,9 +207,17 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     {
         return STATUS_SUCCESS;
     }
+    // The size of an element is Windows's.
+    SIZE_T Stride = pSegmentInfo->SegmentDescriptorStride;
+    if (Stride < sizeof(*pSegment))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s descriptors of %Iu bytes\n", __FUNCTION__, Stride));
+        return STATUS_INVALID_PARAMETER;
+    }
 
-    // Segments are numbered from 1.
-    pSegmentInfo->PagingBufferSegmentId = APERTURE_SEGMENT_ID;
+    // 0 is system memory. In the aperture segment, which the processor does not see, the reset after a timeout failed
+    // in the driver this one is compared with.
+    pSegmentInfo->PagingBufferSegmentId = 0;
     pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
     pSegmentInfo->PagingBufferPrivateDataSize = 0;
 
@@ -209,7 +231,7 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     if (SharedSize != 0)
     {
         // CacheCoherent is for aperture segments only, whatever the host maps.
-        pSegment++;
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + Stride);
         RtlZeroMemory(pSegment, sizeof(*pSegment));
         pSegment->Flags.CpuVisible = TRUE;
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
@@ -236,12 +258,111 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.IamVioGPU = VIOGPU_IAM;
     Info.Flags.Supports3d = pAdapter->GetHost3D()->Has3D();
     Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
+    Info.Flags.Wddm2 = 1;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
     RtlCopyMemory(pQueryAdapterInfo->pOutputData, &Info, sizeof(Info));
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s 3D %d, protocols 0x%I64X\n", __FUNCTION__, Info.Flags.Supports3d, Info.SupportedCapsetIDs));
     return STATUS_SUCCESS;
+}
+
+// The page tables of the GPU, which the host's GPU never sees: Windows keeps them in system memory, four levels of 4 KB
+// pages with 512 entries of 8 bytes, and that is all. ExplicitPageTableInvalidation is for a driver that emulates them:
+// Windows tells it of each change.
+#define GPU_VA_BITS             48
+#define GPU_PAGE_TABLE_LEVELS   4
+#define GPU_PAGE_TABLE_BITS     9
+#define GPU_PAGE_TABLE_ENTRY    8
+#define GPU_PAGE_TABLE_SIZE     PAGE_SIZE
+C_ASSERT((1 << GPU_PAGE_TABLE_BITS) * GPU_PAGE_TABLE_ENTRY == GPU_PAGE_TABLE_SIZE);
+C_ASSERT(GPU_PAGE_TABLE_LEVELS * GPU_PAGE_TABLE_BITS + PAGE_SHIFT == GPU_VA_BITS);
+
+// What WDDM 2 asks on top. STATUS_NOT_SUPPORTED for another type. After utmapp/viogpu-wddm: refusing one of them stops
+// the start of the adapter, which the documentation does not say.
+static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+{
+    PAGED_CODE();
+
+    VOID *pOutput = pQueryAdapterInfo->pOutputData;
+    UINT Size = pQueryAdapterInfo->OutputDataSize;
+    switch (pQueryAdapterInfo->Type)
+    {
+        case DXGKQAITYPE_GPUMMUCAPS:
+            {
+                if (Size < sizeof(DXGK_GPUMMUCAPS))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                DXGK_GPUMMUCAPS *pCaps = (DXGK_GPUMMUCAPS *)pOutput;
+                RtlZeroMemory(pCaps, Size);
+                pCaps->ZeroInPteSupported = 1;
+                pCaps->ExplicitPageTableInvalidation = 1;
+                pCaps->CacheCoherentMemorySupported = 1;
+                pCaps->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+                pCaps->VirtualAddressBitCount = GPU_VA_BITS;
+                pCaps->PageTableLevelCount = GPU_PAGE_TABLE_LEVELS;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_PAGETABLELEVELDESC:
+            {
+                CONST DXGK_QUERYPAGETABLELEVELDESCIN *pLevel =
+                    (CONST DXGK_QUERYPAGETABLELEVELDESCIN *)pQueryAdapterInfo->pInputData;
+                if (Size < sizeof(DXGK_PAGE_TABLE_LEVEL_DESC) || pLevel == NULL ||
+                    pQueryAdapterInfo->InputDataSize < sizeof(*pLevel) || pLevel->LevelIndex >= GPU_PAGE_TABLE_LEVELS)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                // Segment 0, system memory, where a table may not be larger than 4 KB.
+                DXGK_PAGE_TABLE_LEVEL_DESC *pDesc = (DXGK_PAGE_TABLE_LEVEL_DESC *)pOutput;
+                RtlZeroMemory(pDesc, Size);
+                pDesc->PageTableIndexBitCount = GPU_PAGE_TABLE_BITS;
+                pDesc->PageTableSizeInBytes = GPU_PAGE_TABLE_SIZE;
+                pDesc->PageTableAlignmentInBytes = GPU_PAGE_TABLE_SIZE;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_PHYSICALADAPTERCAPS:
+            {
+                if (Size < RTL_SIZEOF_THROUGH_FIELD(DXGK_PHYSICALADAPTERCAPS, Flags))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                // One GPU, whose only engine does the paging too. The handle is the one Windows gave the adapter.
+                DXGK_PHYSICALADAPTERCAPS *pCaps = (DXGK_PHYSICALADAPTERCAPS *)pOutput;
+                RtlZeroMemory(pCaps, Size);
+                pCaps->NumExecutionNodes = 1;
+                pCaps->PagingNodeIndex = 0;
+                pCaps->DxgkPhysicalAdapterHandle =
+                    reinterpret_cast<VioGpuDod *>(hAdapter)->GetDxgkInterface()->DeviceHandle;
+                pCaps->Flags.GpuMmuSupported = 1;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_HISTORYBUFFERPRECISION:
+            {
+                // An element per engine. No history is written: the clock would be the processor's.
+                if (Size < sizeof(DXGKARG_HISTORYBUFFERPRECISION))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                DXGKARG_HISTORYBUFFERPRECISION *pPrecision = (DXGKARG_HISTORYBUFFERPRECISION *)pOutput;
+                RtlZeroMemory(pPrecision, Size);
+                pPrecision->PrecisionBits = 64;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
+        case DXGKQAITYPE_64BITONLYCAPS:
+            {
+                // None of them.
+                if (pOutput == NULL || Size == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                RtlZeroMemory(pOutput, Size);
+                return STATUS_SUCCESS;
+            }
+        default:
+            return STATUS_NOT_SUPPORTED;
+    }
 }
 
 static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
@@ -255,17 +376,28 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         case DXGKQAITYPE_UMDRIVERPRIVATE:
             Status = QueryPrivate(hAdapter, pQueryAdapterInfo);
             break;
-        case DXGKQAITYPE_QUERYSEGMENT3:
+        case DXGKQAITYPE_QUERYSEGMENT4:
             Status = QuerySegments(hAdapter, pQueryAdapterInfo);
             break;
         default:
-            Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+            Status = QueryVirtualMemory(hAdapter, pQueryAdapterInfo);
+            if (Status == STATUS_NOT_SUPPORTED)
+            {
+                Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+            }
             break;
     }
     if (NT_SUCCESS(Status) && pQueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS &&
         pQueryAdapterInfo->OutputDataSize >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, GpuEngineTopology))
     {
         DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+        // As DriverEntry declares.
+        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2;
+        // Each process has its virtual addresses.
+        pDriverCaps->MemoryManagementCaps.VirtualAddressingSupported = 1;
+        pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
+        // Required from WDDM 1.3.
+        pDriverCaps->FlipCaps.FlipIndependent = 1;
         // One engine, and contexts (DxgkDdiCreateContext).
         pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
@@ -340,25 +472,96 @@ static NTSTATUS APIENTRY VioGpu3DDestroyDevice(_In_ CONST HANDLE hDevice)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS APIENTRY VioGpu3DCreateProcess(_In_ CONST HANDLE, _Inout_ DXGKARG_CREATEPROCESS *pCreateProcess)
+{
+    PAGED_CODE();
+
+    VIOGPU3D_PROCESS *pProcess = new (NonPagedPoolNx) VIOGPU3D_PROCESS;
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s %p, flags 0x%X\n", __FUNCTION__, pProcess, pCreateProcess->Flags.Value));
+    if (pProcess == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    pProcess->hDxgkProcess = pCreateProcess->hDxgkProcess;
+    pCreateProcess->hKmdProcess = pProcess;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDestroyProcess(_In_ CONST HANDLE, _In_ CONST HANDLE hKmdProcess)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, hKmdProcess));
+    delete reinterpret_cast<VIOGPU3D_PROCESS *>(hKmdProcess);
+    return STATUS_SUCCESS;
+}
+
+// Only called for tables of two levels. The number of entries that fit in whole pages.
+static SIZE_T APIENTRY VioGpu3DGetRootPageTableSize(_In_ CONST HANDLE,
+                                                    _Inout_ DXGKARG_GETROOTPAGETABLESIZE *pGetRootPageTableSize)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+    SIZE_T Size = ROUND_TO_PAGES(max((SIZE_T)pGetRootPageTableSize->NumberOfPte, 1) * GPU_PAGE_TABLE_ENTRY);
+    pGetRootPageTableSize->NumberOfPte = (UINT)(Size / GPU_PAGE_TABLE_ENTRY);
+    return Size;
+}
+
+// Nothing reads the tables, so there is nothing to tell.
+static VOID APIENTRY VioGpu3DSetRootPageTable(_In_ CONST HANDLE, _In_ CONST DXGKARG_SETROOTPAGETABLE *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
+}
+
+static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
+                                                 UINT NodeOrdinalAndAdapterIndex,
+                                                 _Out_ DXGKARG_GETNODEMETADATA *pGetNodeMetadata)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node 0x%X\n", __FUNCTION__, NodeOrdinalAndAdapterIndex));
+
+    if (DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinalAndAdapterIndex) != 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // The name stays empty: it is for an engine of another type.
+    RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
+    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+    pGetNodeMetadata->GpuMmuSupported = TRUE;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s node %u, flags 0x%X\n", __FUNCTION__, pCreateContext->NodeOrdinal, pCreateContext->Flags.Value));
 
+    BOOLEAN IsSystem = pCreateContext->Flags.SystemContext || pCreateContext->Flags.GdiContext;
+    if (!IsSystem && !pCreateContext->Flags.VirtualAddressing)
+    {
+        // No program needs physical addresses.
+        return STATUS_INVALID_PARAMETER;
+    }
     VIOGPU3D_CONTEXT *pContext = new (NonPagedPoolNx) VIOGPU3D_CONTEXT;
     if (pContext == NULL)
     {
         return STATUS_NO_MEMORY;
     }
     pContext->hDevice = hDevice;
+    pContext->IsSystem = IsSystem;
+    pContext->IsVirtual = pCreateContext->Flags.VirtualAddressing;
     pCreateContext->hContext = pContext;
-    // The buffers Windows makes for the context. DxgkDdiPresent goes on in another one when a page is not enough.
+    // The buffers Windows makes for the context. DxgkDdiPresent goes on in another one when a page is not enough. They
+    // have to be in the aperture segment, bit 0: with none, Windows 11 24H2 stops in its own code (bugcheck 0x3B) in
+    // the driver this one is compared with.
+    RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
     pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
-    pCreateContext->ContextInfo.DmaBufferSegmentSet = 0;
-    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 4 * sizeof(VIOGPU_DMA_RECORD);
-    pCreateContext->ContextInfo.AllocationListSize = 16;
-    pCreateContext->ContextInfo.PatchLocationListSize = 16;
+    pCreateContext->ContextInfo.DmaBufferSegmentSet = 1;
+    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = VIOGPU_DMA_RECORDS * sizeof(VIOGPU_DMA_RECORD);
+    pCreateContext->ContextInfo.AllocationListSize = DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
+    pCreateContext->ContextInfo.PatchLocationListSize = DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
     return STATUS_SUCCESS;
 }
 
@@ -390,6 +593,22 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
     PAGED_CODE();
+    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE)
+    {
+        // Nothing reads the tables. For a surface, the trace tells whether its pages came this way.
+        CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate = &pBuildPagingBuffer->UpdatePageTable;
+        CONST DXGK_PTE *pFirst = pUpdate->NumPageTableEntries != 0 ? pUpdate->pPageTableEntries : NULL;
+        DbgPrint(pUpdate->hAllocation != NULL ? TRACE_LEVEL_WARNING : TRACE_LEVEL_VERBOSE,
+                 ("3D: %s page table level %u, %p, %u entries, repeat %u, first 0x%I64X at 0x%I64X\n",
+                  __FUNCTION__,
+                  pUpdate->PageTableLevel,
+                  pUpdate->hAllocation,
+                  pUpdate->NumPageTableEntries,
+                  pUpdate->Flags.Repeat,
+                  pFirst != NULL ? pFirst->Flags : 0,
+                  pFirst != NULL ? pFirst->PageAddress : 0));
+        return STATUS_SUCCESS;
+    }
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s operation %d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
 
     // Without an allocation, it is a buffer of Windows.
@@ -475,28 +694,43 @@ static BOOLEAN ArePixelsAlike(D3DDDIFORMAT First, D3DDDIFORMAT Second)
     return FirstIsBgr == SecondIsBgr;
 }
 
-static VioGpuAllocation *GetPresentAllocation(_In_ CONST DXGKARG_PRESENT *pPresent, UINT Index)
+// Both lists are at the same place in DXGKARG_PRESENT. The documentation reserves pAllocationInfo for the system, but
+// it is what a context with virtual addresses gets (utmapp/viogpu-wddm), and its elements are larger.
+static VioGpuAllocation *GetPresentAllocation(_In_ CONST VIOGPU3D_CONTEXT *pContext,
+                                              _In_ CONST DXGKARG_PRESENT *pPresent,
+                                              UINT Index)
 {
     PAGED_CODE();
-    VIOGPU_OPEN_ALLOCATION *pOpen =
-        reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(pPresent->pAllocationList[Index].hDeviceSpecificAllocation);
+    HANDLE hOpen = pContext->IsVirtual ? pPresent->pAllocationInfo[Index].hDeviceSpecificAllocation
+                                       : pPresent->pAllocationList[Index].hDeviceSpecificAllocation;
+    VIOGPU_OPEN_ALLOCATION *pOpen = reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(hOpen);
     return pOpen != NULL ? pOpen->pAllocation : NULL;
 }
 
 // Writes a copy into the DMA buffer. Only a plain one: no stretching, rotation, color key, fill or conversion, which
 // are traced, to tell whether Windows needs them.
-static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRESENT *pPresent)
+static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
 {
     PAGED_CODE();
+
+    CONST VIOGPU3D_CONTEXT *pContext = reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(hContext);
 
     // A flip by address comes without a DMA buffer: there is only the source to check.
     // DxgkDdiSetVidPnSourceAddress makes it.
     if (pPresent->Flags.Flip && pPresent->pDmaBuffer == NULL)
     {
-        VioGpuAllocation *pFlipped = GetPresentAllocation(pPresent, DXGK_PRESENT_SOURCE_INDEX);
+        VioGpuAllocation *pFlipped = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("3D: %s flip to %p, flags 0x%X\n", __FUNCTION__, pFlipped, pPresent->Flags.Value));
         return pFlipped != NULL ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+    }
+
+    if (!pContext->IsSystem)
+    {
+        // See VIOGPU_DMA_RECORD.
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: from a program, flags 0x%X\n", __FUNCTION__, pPresent->Flags.Value));
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     CONST RECT *pSrc = &pPresent->SrcRect;
@@ -521,8 +755,8 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRES
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    VioGpuAllocation *pSource = GetPresentAllocation(pPresent, DXGK_PRESENT_SOURCE_INDEX);
-    VioGpuAllocation *pDestination = GetPresentAllocation(pPresent, DXGK_PRESENT_DESTINATION_INDEX);
+    VioGpuAllocation *pSource = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
+    VioGpuAllocation *pDestination = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_DESTINATION_INDEX);
     if (pSource == NULL || pDestination == NULL || pSource == pDestination)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s refused: from %p to %p\n", __FUNCTION__, pSource, pDestination));
@@ -539,7 +773,8 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRES
 
     CONST UINT HeaderSize = FIELD_OFFSET(VIOGPU_COPY_COMMAND, Rects);
     if (pPresent->DmaSize < HeaderSize + sizeof(RECT) ||
-        pPresent->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_RECORD) || pPresent->PatchLocationListOutSize < 2)
+        pPresent->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_RECORD) ||
+        (!pContext->IsVirtual && pPresent->PatchLocationListOutSize < 2))
     {
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("3D: %s refused: %u bytes, %u private, %u patch locations\n",
@@ -586,14 +821,18 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRES
     pRecord->Size = pCopy->Header.Size;
     pRecord->pCommands = pCopy;
 
-    // Nothing in the buffer is an address to patch, but both surfaces have to be listed: Windows maps them for it.
-    RtlZeroMemory(pPresent->pPatchLocationListOut, 2 * sizeof(D3DDDI_PATCHLOCATIONLIST));
-    pPresent->pPatchLocationListOut[0].AllocationIndex = DXGK_PRESENT_SOURCE_INDEX;
-    pPresent->pPatchLocationListOut[1].AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX;
+    // Nothing in the buffer is an address to patch, but both surfaces have to be listed: Windows maps them for it. With
+    // virtual addresses there is no list.
+    if (!pContext->IsVirtual)
+    {
+        RtlZeroMemory(pPresent->pPatchLocationListOut, 2 * sizeof(D3DDDI_PATCHLOCATIONLIST));
+        pPresent->pPatchLocationListOut[0].AllocationIndex = DXGK_PRESENT_SOURCE_INDEX;
+        pPresent->pPatchLocationListOut[1].AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX;
+        pPresent->pPatchLocationListOut += 2;
+    }
 
     pPresent->pDmaBuffer = (PUCHAR)pPresent->pDmaBuffer + pCopy->Header.Size;
     pPresent->pDmaBufferPrivateData = pRecord + 1;
-    pPresent->pPatchLocationListOut += 2;
 
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s %p to %p, %u parts of %u\n", __FUNCTION__, pSource, pDestination, pCopy->RectCount, PartCount));
@@ -649,6 +888,12 @@ static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PAT
     return STATUS_SUCCESS;
 }
 
+// Only a context of Windows has records (VIOGPU_DMA_RECORD). A paging buffer has neither a context nor anything to run.
+static BOOLEAN HasRecords(_In_opt_ HANDLE hContext, DXGK_SUBMITCOMMANDFLAGS Flags)
+{
+    return !Flags.Paging && hContext != NULL && reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(hContext)->IsSystem;
+}
+
 static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter,
                                                _In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand)
 {
@@ -658,7 +903,42 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter,
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
         return STATUS_SUCCESS;
     }
-    pAdapter->GetEngine()->Submit(pSubmitCommand);
+    UINT Begin = pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset;
+    UINT End = pSubmitCommand->DmaBufferPrivateDataSubmissionEndOffset;
+    VIOGPU_DMA_RECORD *pRecords = NULL;
+    if (HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags) && pSubmitCommand->pDmaBufferPrivateData != NULL &&
+        Begin < End && End <= pSubmitCommand->DmaBufferPrivateDataSize)
+    {
+        pRecords = (VIOGPU_DMA_RECORD *)((UCHAR *)pSubmitCommand->pDmaBufferPrivateData + Begin);
+    }
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s flags 0x%X\n", __FUNCTION__, pSubmitCommand->Flags.Value));
+    pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
+                                  pSubmitCommand->NodeOrdinal,
+                                  pSubmitCommand->EngineOrdinal,
+                                  pRecords,
+                                  pRecords != NULL ? End - Begin : 0);
+    return STATUS_SUCCESS;
+}
+
+// The same for a context with virtual addresses, into the same queue.
+static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter,
+                                                      _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+{
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
+        return STATUS_SUCCESS;
+    }
+    VIOGPU_DMA_RECORD *pRecords = HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags)
+                                      ? (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData
+                                      : NULL;
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s flags 0x%X\n", __FUNCTION__, pSubmitCommand->Flags.Value));
+    pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
+                                  pSubmitCommand->NodeOrdinal,
+                                  pSubmitCommand->EngineOrdinal,
+                                  pRecords,
+                                  pSubmitCommand->DmaBufferPrivateDataSize);
     return STATUS_SUCCESS;
 }
 

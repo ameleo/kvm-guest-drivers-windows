@@ -61,9 +61,13 @@ struct VIOGPU_COPY_COMMAND
     RECT Rects[ANYSIZE_ARRAY];
 };
 
-// The private data of a DMA buffer, a record for each call that wrote to it: DxgkDdiSubmitCommand gives the address of
-// the private data, but only the physical one of the buffer.
+// The private data of a DMA buffer, a record for each call that wrote to it: a submission gives the address of the
+// private data, but not one of the buffer that the processor can use. A record is good for one submission.
+//
+// It holds an address of the kernel, so only the contexts of Windows itself have records: a program writes the private
+// data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
 #define VIOGPU_DMA_RECORD_MAGIC 0x414D4456 // 'VDMA'
+#define VIOGPU_DMA_RECORDS      4
 struct VIOGPU_DMA_RECORD
 {
     UINT Magic;
@@ -85,8 +89,12 @@ class VioGpuEngine : public VioGpuComponent
     NTSTATUS Start(void) override;
     void Stop(void) override;
 
-    // At DISPATCH_LEVEL or below.
-    void Submit(_In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand);
+    // At DISPATCH_LEVEL or below. pRecords, which may be NULL, are those of a context of Windows, Size bytes at most.
+    void Submit(UINT Fence,
+                UINT NodeOrdinal,
+                UINT EngineOrdinal,
+                _Inout_updates_bytes_opt_(Size) VIOGPU_DMA_RECORD *pRecords,
+                UINT Size);
     void Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand);
     UINT GetLastCompletedFence(void) const
     {
@@ -105,7 +113,7 @@ class VioGpuEngine : public VioGpuComponent
         UINT Fence;
         UINT NodeOrdinal;
         UINT EngineOrdinal;
-        CONST VIOGPU_DMA_RECORD *pRecords;
+        VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
     };
     struct NOTIFICATION

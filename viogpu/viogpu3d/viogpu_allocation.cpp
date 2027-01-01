@@ -244,10 +244,12 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CR
         pInfo->SupportedReadSegmentSet = 1;
         pInfo->SupportedWriteSegmentSet = 1;
         pInfo->EvictionSegmentSet = 1;
-        pInfo->MaximumRenamingListLength = 0;
-        // A primary may not be cached nor fixed in memory: nothing but access by the processor.
-        pInfo->Flags.Value = 0;
-        pInfo->Flags.CpuVisible = TRUE;
+        pInfo->PhysicalAdapterIndex = 0;
+        // A primary may not be cached nor fixed in memory. The engine uses the pages themselves, not a virtual address:
+        // Windows then maps the surface in its segment, which tells them (VioGpuAllocation::SetPages).
+        pInfo->FlagsWddm2.Value = 0;
+        pInfo->FlagsWddm2.CpuVisible = TRUE;
+        pInfo->FlagsWddm2.AccessedPhysically = TRUE;
         pInfo->pAllocationUsageHint = NULL;
         pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
 
