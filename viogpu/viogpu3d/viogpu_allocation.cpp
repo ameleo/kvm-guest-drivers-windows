@@ -329,7 +329,16 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
         DXGKARGCB_GETHANDLEDATA HandleData = {};
         HandleData.hObject = pInfo->hAllocation;
         HandleData.Type = DXGK_HANDLE_ALLOCATION;
-        pOpen->pAllocation = reinterpret_cast<VioGpuAllocation *>(pDxgkInterface->DxgkCbGetHandleData(&HandleData));
+        // DxgkCbGetHandleData is refused from WDDM 2.0. The object is ours: it lasts until DxgkDdiDestroyAllocation, which
+        // comes after every DxgkDdiCloseAllocation, so it can be kept past the release.
+        DXGKARGCB_RELEASEHANDLEDATA Release = {};
+        Release.Type = DXGK_HANDLE_ALLOCATION;
+        pOpen->pAllocation = reinterpret_cast<VioGpuAllocation *>(
+            pDxgkInterface->DxgkCbAcquireHandleData(&HandleData, &Release.ReleaseHandle));
+        if (Release.ReleaseHandle != NULL)
+        {
+            pDxgkInterface->DxgkCbReleaseHandleData(Release);
+        }
         if (pOpen->pAllocation == NULL)
         {
             delete pOpen;
