@@ -1,7 +1,7 @@
 /*
- * Copyright (C) 2019-2022 Red Hat, Inc.
+ * Copyright (C) 2027 Ameleo
  *
- * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ * Written By: Mickaël Bourneuf <mickael.bourneuf@ameleo.fr>
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
