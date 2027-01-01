@@ -225,9 +225,13 @@ static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivate
         return FALSE;
     }
     RtlCopyMemory(pRequest, pPrivateData, sizeof(*pRequest));
-    return pRequest->Type == VIOGPU_RESOURCE_TYPE_BLOB && pRequest->Blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D &&
-           (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) == 0 &&
-           pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 && pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
+    BOOLEAN IsKnown = pRequest->Type == VIOGPU_RESOURCE_TYPE_SHARED;
+    if (pRequest->Type == VIOGPU_RESOURCE_TYPE_BLOB)
+    {
+        IsKnown = pRequest->Blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D &&
+                  (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) == 0;
+    }
+    return IsKnown && pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 && pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
            pRequest->CmdSize % sizeof(ULONG) == 0 && pRequest->CmdSize <= Size - sizeof(*pRequest);
 }
 
@@ -243,19 +247,19 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
         Request.Size > SharedSize)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
-                 ("3D: %s refused: type %u, memory %u, flags 0x%X, %I64u bytes, command %u, private data %u\n",
+                 ("3D: %s refused: type %u, %I64u bytes, command %u, private data %u\n",
                   __FUNCTION__,
                   Request.Type,
-                  Request.Blob.blob_mem,
-                  Request.Blob.blob_flags,
                   Request.Size,
                   Request.CmdSize,
                   pInfo->PrivateDriverDataSize));
         return STATUS_INVALID_PARAMETER;
     }
     VIOGPU_MEMORY Memory = {};
-    Memory.Flags = Request.Blob.blob_flags;
-    Memory.BlobId = Request.Blob.blob_id;
+    // The host has to let other contexts have what is shared.
+    BOOLEAN IsShared = Request.Type == VIOGPU_RESOURCE_TYPE_SHARED;
+    Memory.Flags = IsShared ? VIOGPU_BLOB_FLAG_USE_SHAREABLE : Request.Blob.blob_flags;
+    Memory.BlobId = IsShared ? Request.Shared.blob_id : Request.Blob.blob_id;
     Memory.Size = Request.Size;
     VioGpuAllocation *pAllocation = new (NonPagedPoolNx) VioGpuAllocation(&Memory);
     if (pAllocation == NULL)
@@ -279,9 +283,10 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     pInfo->pAllocationUsageHint = NULL;
     pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s %p, %I64u bytes, flags 0x%X, blob %I64u\n",
+             ("3D: %s %p, type %u, %I64u bytes, flags 0x%X, blob %I64u\n",
               __FUNCTION__,
               pAllocation,
+              Request.Type,
               Memory.Size,
               Memory.Flags,
               Memory.BlobId));
@@ -414,8 +419,54 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
     return STATUS_SUCCESS;
 }
 
+// Another open of the same memory by the same device has the host let its context use it. Under the lock of the memory.
+static BOOLEAN IsAttachedElsewhere(_In_ CONST VIOGPU_MEMORY *pMemory, _In_ CONST VIOGPU_OPEN_ALLOCATION *pOpen)
+{
+    PAGED_CODE();
+
+    for (CONST LIST_ENTRY *pEntry = pMemory->Opens.Flink; pEntry != &pMemory->Opens; pEntry = pEntry->Flink)
+    {
+        CONST VIOGPU_OPEN_ALLOCATION *pOther = CONTAINING_RECORD(pEntry, VIOGPU_OPEN_ALLOCATION, Entry);
+        if (pOther != pOpen && pOther->pDevice == pOpen->pDevice && pOther->IsAttached)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// The context of a device gets to use the memory with the first open, and until the last is closed.
+static void Attach(_In_ VioGpuAdapter *pAdapter, _Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
+{
+    PAGED_CODE();
+
+    VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
+    ExAcquireFastMutex(&pMemory->Lock);
+    pOpen->IsAttached = IsAttachedElsewhere(pMemory, pOpen) ||
+                        pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pMemory, TRUE);
+    InsertTailList(&pMemory->Opens, &pOpen->Entry);
+    ExReleaseFastMutex(&pMemory->Lock);
+}
+
+static void Detach(_In_opt_ VioGpuAdapter *pAdapter, _Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
+{
+    PAGED_CODE();
+
+    VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
+    ExAcquireFastMutex(&pMemory->Lock);
+    RemoveEntryList(&pOpen->Entry);
+    if (pOpen->IsAttached && pAdapter != NULL && !IsAttachedElsewhere(pMemory, pOpen))
+    {
+        pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pMemory, FALSE);
+    }
+    pOpen->IsAttached = FALSE;
+    ExReleaseFastMutex(&pMemory->Lock);
+}
+
 // The memory of a program is made on the host here and not in VioGpu3DCreateAllocation, which does not know the device,
-// and so neither the context it belongs to.
+// and so neither the context it belongs to. The other devices that open it, for what is shared, only get to use it: it
+// belongs to the adapter, and stays until VioGpu3DDestroyAllocation, even when the device that made it is gone. Windows
+// opens it for devices of its own too, which have no context.
 static NTSTATUS OpenMemory(BOOLEAN Create,
                            _In_ CONST DXGK_OPENALLOCATIONINFO *pInfo,
                            _Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
@@ -434,6 +485,12 @@ static NTSTATUS OpenMemory(BOOLEAN Create,
         {
             return STATUS_INVALID_PARAMETER;
         }
+        // The names of the memory are those of the context that makes it.
+        if (Request.Type == VIOGPU_RESOURCE_TYPE_SHARED && Request.Shared.create_ctx_id != 0 &&
+            Request.Shared.create_ctx_id != pOpen->pDevice->ContextId)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
         CONST UCHAR *pCommands = (CONST UCHAR *)pInfo->pPrivateDriverData + sizeof(Request);
         NTSTATUS Status = pAdapter->GetHost3D()->CreateMemory(pOpen->pDevice,
                                                               pOpen->pAllocation->GetMemory(),
@@ -444,7 +501,14 @@ static NTSTATUS OpenMemory(BOOLEAN Create,
             return Status == STATUS_INSUFFICIENT_RESOURCES ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
         }
     }
-    pOpen->IsAttached = pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pOpen->pAllocation->GetMemory(), TRUE);
+    Attach(pAdapter, pOpen);
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s resource %u, %s, context %u %s\n",
+              __FUNCTION__,
+              pOpen->pAllocation->GetMemory()->ResourceId,
+              Create ? "created" : "opened",
+              pOpen->pDevice->ContextId,
+              pOpen->IsAttached ? "has it" : "does not have it"));
     return STATUS_SUCCESS;
 }
 
@@ -461,9 +525,9 @@ static void CloseOpened(_In_ VIOGPU_OPEN_ALLOCATION *pOpen)
     {
         VioGpuHost3D::CloseWindow(pOpen);
     }
-    if (pOpen->IsAttached && pAdapter != NULL)
+    if (!pOpen->pAllocation->IsSurface())
     {
-        pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pOpen->pAllocation->GetMemory(), FALSE);
+        Detach(pAdapter, pOpen);
     }
     delete pOpen;
 }
@@ -506,6 +570,7 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
             break;
         }
         pOpen->pDevice = pDevice;
+        InitializeListHead(&pOpen->Entry);
         pOpen->IsAttached = FALSE;
         pOpen->UserAddress = NULL;
         pOpen->pMdl = NULL;

@@ -164,9 +164,12 @@ C_ASSERT(sizeof(VIOGPU_CAPSET_REQ) == 20);
 C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 
 // The private data with which a user-mode driver of viogpu3d asks for memory of the host (D3DKMTCreateAllocation2), for
-// the context of its device. The layouts are also those of Max and of utmapp/viogpu-wddm, whose other types of
-// allocations are not supported: their room is kept.
+// the context of its device. The layouts are also those of Max and of utmapp/viogpu-wddm, whose type 0, a resource of
+// virgl, is not supported: its room is kept.
 #define VIOGPU_RESOURCE_TYPE_BLOB      1
+// Memory that other devices, of this program or of others, may open. Windows gives them the private data as it was
+// written here, so they know what is in it. The processor does not see it (VIOGPU_RES_INFO).
+#define VIOGPU_RESOURCE_TYPE_SHARED    3
 #define VIOGPU_BLOB_MEM_HOST3D         0x0002
 #define VIOGPU_BLOB_FLAG_USE_MAPPABLE  0x0001
 #define VIOGPU_BLOB_FLAG_USE_SHAREABLE 0x0002
@@ -178,11 +181,51 @@ typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
     ULONGLONG blob_id; // the name of the memory in the protocol of the context
 } VIOGPU_RESOURCE_BLOB_OPTIONS;
 
+typedef struct _VIOGPU_BLOB_INFO
+{
+    ULONG width;
+    ULONG height;
+    ULONG format; // enum virtio_gpu_formats
+    ULONG bind;
+    ULONG strides[4];
+    ULONG offsets[4];
+} VIOGPU_BLOB_INFO;
+
+// The driver only uses the first two. The rest is for the one that opens it, and says what Direct3D and the host make
+// of the picture; no two drivers have to agree on it but those of the same protocol.
+typedef struct _VIOGPU_RESOURCE_SHARED_OPTIONS
+{
+    ULONGLONG blob_id;
+    ULONG create_ctx_id; // 0, or the context of the device that creates it
+    ULONG primary;
+    VIOGPU_BLOB_INFO ScanoutInfo;
+    ULONG width;
+    ULONG height;
+    ULONG mip_levels;
+    ULONG array_size;
+    ULONG format; // DXGI_FORMAT
+    ULONG sample_count;
+    ULONG usage;
+    ULONG bind_flags;
+    ULONG cpu_access_flags;
+    ULONG misc_flags;
+    ULONG texture_layout;
+    ULONG plane_count;
+    ULONGLONG modifier; // of DRM
+    ULONGLONG allocation_size;
+    struct
+    {
+        ULONGLONG offset;
+        ULONGLONG pitch;
+    } planes[4];
+} VIOGPU_RESOURCE_SHARED_OPTIONS;
+
 typedef struct _VIOGPU_CREATE_MEMORY
 {
-    ULONG Type; // VIOGPU_RESOURCE_TYPE_BLOB
+    ULONG Type; // VIOGPU_RESOURCE_TYPE_BLOB or VIOGPU_RESOURCE_TYPE_SHARED
     union {
         VIOGPU_RESOURCE_BLOB_OPTIONS Blob;
+        VIOGPU_RESOURCE_SHARED_OPTIONS Shared;
         UCHAR Room[192];
     };
     ULONGLONG Size;
@@ -192,6 +235,7 @@ typedef struct _VIOGPU_CREATE_MEMORY
 } VIOGPU_CREATE_MEMORY;
 #pragma pack()
 #define VIOGPU_CREATE_CMD_MAX 0x4000
+C_ASSERT(sizeof(VIOGPU_RESOURCE_SHARED_OPTIONS) == 192);
 C_ASSERT(FIELD_OFFSET(VIOGPU_CREATE_MEMORY, Size) == 196);
 C_ASSERT(sizeof(VIOGPU_CREATE_MEMORY) == 216);
 

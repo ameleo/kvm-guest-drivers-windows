@@ -75,6 +75,8 @@ struct VIOGPU_MEMORY
     UINT WindowCount;
     ULONG FirstPage;
     MEMORY_CACHING_TYPE Cache;
+    // The devices it is open on (VIOGPU_OPEN_ALLOCATION::Entry), under the lock: a device may open it more than once.
+    LIST_ENTRY Opens;
 };
 
 class VioGpuAllocation
@@ -88,6 +90,7 @@ class VioGpuAllocation
         m_IsSurface = TRUE;
         RtlZeroMemory(&m_Memory, sizeof(m_Memory));
         ExInitializeFastMutex(&m_Memory.Lock);
+        InitializeListHead(&m_Memory.Opens);
     }
     VioGpuAllocation(_In_ CONST VIOGPU_MEMORY *pMemory) : m_Memory(*pMemory)
     {
@@ -97,6 +100,7 @@ class VioGpuAllocation
         m_IsSurface = FALSE;
         RtlZeroMemory(&m_Surface, sizeof(m_Surface));
         ExInitializeFastMutex(&m_Memory.Lock);
+        InitializeListHead(&m_Memory.Opens);
     }
     ~VioGpuAllocation(void)
     {
@@ -163,7 +167,9 @@ struct VIOGPU_OPEN_ALLOCATION
 {
     VioGpuAllocation *pAllocation;
     VIOGPU3D_DEVICE *pDevice;
-    // The context of the device uses the resource on the host (VioGpuHost3D::AttachMemory).
+    // For memory: its place in VIOGPU_MEMORY::Opens, and whether the context of the device uses the resource on the
+    // host (VioGpuHost3D::AttachMemory).
+    LIST_ENTRY Entry;
     BOOLEAN IsAttached;
     // Where the program sees it: an address of this process, which is referenced, and how many times it was asked for.
     // Under the lock of the memory.
