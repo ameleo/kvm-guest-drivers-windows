@@ -35,6 +35,7 @@
 
 class VioGpuAdapter;
 struct VIOGPU3D_DEVICE;
+struct VIOGPU_MEMORY;
 
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
 // (4). The driver gives the list to the programs as the host gave it, and knows none of them: the user-mode driver of a
@@ -80,6 +81,16 @@ class VioGpuHost3D : public VioGpuComponent
     // Ends the context a device has on the host, if it has one.
     void DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice);
 
+    // The memory of the programs. Creates it in the context of a device, after CommandSize bytes of commands of the
+    // program, if any, which the host runs in that context.
+    NTSTATUS CreateMemory(_Inout_ VIOGPU3D_DEVICE *pDevice,
+                          _Inout_ VIOGPU_MEMORY *pMemory,
+                          _In_reads_bytes_(CommandSize) CONST UCHAR *pCommands,
+                          UINT CommandSize);
+    void DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory);
+    // Lets the context of a device use it, or no longer. FALSE when there was nothing to tell the host.
+    BOOLEAN AttachMemory(_Inout_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_MEMORY *pMemory, BOOLEAN Attach);
+
   private:
     void FindSharedMemory(void);
     BOOLEAN HasCapset(UINT Id) const
@@ -88,6 +99,7 @@ class VioGpuHost3D : public VioGpuComponent
     }
     NTSTATUS GetCapset(_In_ CONST VIOGPU_CAPSET_REQ *pRequest);
     NTSTATUS CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_CTX_INIT_REQ *pRequest);
+    NTSTATUS QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest);
 
     struct CAPSET
     {

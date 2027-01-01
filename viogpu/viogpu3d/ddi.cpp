@@ -734,7 +734,7 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
         VioGpuAllocation *pFlipped = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("3D: %s flip to %p, flags 0x%X\n", __FUNCTION__, pFlipped, pPresent->Flags.Value));
-        return pFlipped != NULL ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        return pFlipped != NULL && pFlipped->IsSurface() ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
     }
 
     if (!pContext->IsSystem)
@@ -769,7 +769,8 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
 
     VioGpuAllocation *pSource = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
     VioGpuAllocation *pDestination = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_DESTINATION_INDEX);
-    if (pSource == NULL || pDestination == NULL || pSource == pDestination)
+    if (pSource == NULL || pDestination == NULL || pSource == pDestination || !pSource->IsSurface() ||
+        !pDestination->IsSurface())
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s refused: from %p to %p\n", __FUNCTION__, pSource, pDestination));
         return STATUS_INVALID_HANDLE;

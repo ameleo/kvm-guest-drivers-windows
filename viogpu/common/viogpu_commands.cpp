@@ -219,6 +219,81 @@ NTSTATUS VioGpuCommands::CtxDestroy(UINT ctx_id)
     return Send(m_pCtrl, vbuf);
 }
 
+// Lets a context use a resource, or no longer.
+NTSTATUS VioGpuCommands::CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN attach)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_RESOURCE cmd = (PGPU_CMD_CTX_RESOURCE)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
+    cmd->hdr.ctx_id = ctx_id;
+    cmd->resource_id = res_id;
+
+    return Send(m_pCtrl, vbuf);
+}
+
+// Gives a context commands in the words of its protocol, and waits until the host has taken them.
+NTSTATUS VioGpuCommands::Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_SUBMIT cmd = (PGPU_CMD_SUBMIT)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    PVOID payload = m_pCtrl->AllocPayload(vbuf, size);
+    if (payload == NULL)
+    {
+        m_pCtrl->ReleaseBuffer(vbuf);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(payload, commands, size);
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+    cmd->hdr.ctx_id = ctx_id;
+    cmd->size = size;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
+// Makes a resource of memory that the context has on the host, under a name of its protocol, blob_id.
+NTSTATUS VioGpuCommands::ResourceCreateHostBlob(UINT ctx_id,
+                                                UINT res_id,
+                                                UINT flags,
+                                                ULONGLONG blob_id,
+                                                ULONGLONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_RES_CREATE_BLOB cmd = (PGPU_RES_CREATE_BLOB)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
+    cmd->hdr.ctx_id = ctx_id;
+    cmd->resource_id = res_id;
+    cmd->blob_mem = VIRTIO_GPU_BLOB_MEM_HOST3D;
+    cmd->blob_flags = flags;
+    cmd->blob_id = blob_id;
+    cmd->size = size;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
 // Copies the EDID an answer to GET_EDID carries, which starts at its first byte, as many bytes as the host says it
 // returned and at most size. The rest of edid is cleared.
 BOOLEAN VioGpuCommands::CopyEdid(PGPU_RESP_EDID resp, PBYTE edid, ULONG size, PULONG copied)

@@ -163,6 +163,58 @@ typedef struct _VIOGPU_CTX_INIT_REQ
 C_ASSERT(sizeof(VIOGPU_CAPSET_REQ) == 20);
 C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 
+// The private data with which a user-mode driver of viogpu3d asks for memory of the host (D3DKMTCreateAllocation2), for
+// the context of its device. The layouts are also those of Max and of utmapp/viogpu-wddm, whose other types of
+// allocations are not supported: their room is kept.
+#define VIOGPU_RESOURCE_TYPE_BLOB      1
+#define VIOGPU_BLOB_MEM_HOST3D         0x0002
+#define VIOGPU_BLOB_FLAG_USE_MAPPABLE  0x0001
+#define VIOGPU_BLOB_FLAG_USE_SHAREABLE 0x0002
+#pragma pack(1)
+typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
+{
+    ULONG blob_mem;
+    ULONG blob_flags;
+    ULONGLONG blob_id; // the name of the memory in the protocol of the context
+} VIOGPU_RESOURCE_BLOB_OPTIONS;
+
+typedef struct _VIOGPU_CREATE_MEMORY
+{
+    ULONG Type; // VIOGPU_RESOURCE_TYPE_BLOB
+    union {
+        VIOGPU_RESOURCE_BLOB_OPTIONS Blob;
+        UCHAR Room[192];
+    };
+    ULONGLONG Size;
+    ULONGLONG LookupCookie; // not used
+    // Bytes that follow: commands of the protocol, which the host runs in the context right before it makes the memory.
+    ULONG CmdSize;
+} VIOGPU_CREATE_MEMORY;
+#pragma pack()
+#define VIOGPU_CREATE_CMD_MAX 0x4000
+C_ASSERT(FIELD_OFFSET(VIOGPU_CREATE_MEMORY, Size) == 196);
+C_ASSERT(sizeof(VIOGPU_CREATE_MEMORY) == 216);
+
+// What the host has for an allocation. VIOGPU_RES_QUERY only tells.
+#define VIOGPU_RES_QUERY 0x104
+#pragma pack(1)
+typedef struct _VIOGPU_RES_INFO_REQ
+{
+    UINT ResHandle; // in: the D3DKMT_HANDLE of the allocation, on the device the escape is sent on
+    ULONG Id;       // out: the number of the resource for the host
+    BOOL IsBlob;
+    BOOL IsCreated; // out: the host has it
+    BOOL InfoValid; // out: FALSE, Info is not filled
+    ULONG Info[12];
+    ULONG BlobMem;
+    ULONGLONG BlobId;
+    ULONGLONG Size;
+    ULONGLONG UserVa;       // out: 0
+    ULONGLONG LookupCookie; // not used
+} VIOGPU_RES_INFO_REQ;
+#pragma pack()
+C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
+
 // The layout helpers and drivers of other builds share. Helpers built before VIOGPU_GET_SOURCE_RESOLUTION send an
 // 8-byte VIOGPU_ESCAPE: the data of the escapes they know fits in it.
 C_ASSERT(sizeof(VIOGPU_DISP_MODE) == 4);

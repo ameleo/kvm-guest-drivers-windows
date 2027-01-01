@@ -67,6 +67,9 @@ class VioGpuCommands
     NTSTATUS GetCapset(UINT id, UINT version, PGPU_RESP_CAPSET capset, ULONG size);
     NTSTATUS CtxCreate(UINT ctx_id, UINT capset_id, _In_reads_(length) CONST UCHAR *name, ULONG length);
     NTSTATUS CtxDestroy(UINT ctx_id);
+    NTSTATUS CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN attach);
+    NTSTATUS Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size);
+    NTSTATUS ResourceCreateHostBlob(UINT ctx_id, UINT res_id, UINT flags, ULONGLONG blob_id, ULONGLONG size);
     NTSTATUS ResourceCreate2D(UINT res_id, UINT format, UINT width, UINT height);
     NTSTATUS ResourceUnref(UINT id, BOOLEAN wait = FALSE);
     NTSTATUS SetScanout(UINT scan_id, UINT res_id, UINT width, UINT height, UINT x, UINT y, BOOLEAN wait = FALSE);

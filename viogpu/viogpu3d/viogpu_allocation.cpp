@@ -211,7 +211,92 @@ NTSTATUS APIENTRY VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CREATEALLOCATION *pCreateAllocation)
+// The private data of an allocation is either a surface of ours or what a program wrote, of which nothing can be
+// trusted. Copies and checks the latter.
+static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivateData,
+                                 UINT Size,
+                                 _Out_ VIOGPU_CREATE_MEMORY *pRequest)
+{
+    PAGED_CODE();
+
+    RtlZeroMemory(pRequest, sizeof(*pRequest));
+    if (pPrivateData == NULL || Size < sizeof(*pRequest))
+    {
+        return FALSE;
+    }
+    RtlCopyMemory(pRequest, pPrivateData, sizeof(*pRequest));
+    return pRequest->Type == VIOGPU_RESOURCE_TYPE_BLOB && pRequest->Blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D &&
+           (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) == 0 &&
+           pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 && pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
+           pRequest->CmdSize % sizeof(ULONG) == 0 && pRequest->CmdSize <= Size - sizeof(*pRequest);
+}
+
+// Windows counts the memory of the programs in the segment shared with the host, but where it puts it there means
+// nothing: the driver will choose the place of what is looked at. So a program may not lock it (no CpuVisible), which
+// would show it the memory of another.
+static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
+{
+    PAGED_CODE();
+
+    VIOGPU_CREATE_MEMORY Request;
+    if (!ReadMemoryRequest(pInfo->pPrivateDriverData, pInfo->PrivateDriverDataSize, &Request) ||
+        Request.Size > SharedSize)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: type %u, memory %u, flags 0x%X, %I64u bytes, command %u, private data %u\n",
+                  __FUNCTION__,
+                  Request.Type,
+                  Request.Blob.blob_mem,
+                  Request.Blob.blob_flags,
+                  Request.Size,
+                  Request.CmdSize,
+                  pInfo->PrivateDriverDataSize));
+        return STATUS_INVALID_PARAMETER;
+    }
+    VIOGPU_MEMORY Memory = {};
+    Memory.Flags = Request.Blob.blob_flags;
+    Memory.BlobId = Request.Blob.blob_id;
+    Memory.Size = Request.Size;
+    VioGpuAllocation *pAllocation = new (NonPagedPoolNx) VioGpuAllocation(&Memory);
+    if (pAllocation == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+
+    pInfo->hAllocation = pAllocation;
+    pInfo->Size = (SIZE_T)Request.Size;
+    pInfo->Alignment = 0;
+    pInfo->PitchAlignedSize = 0;
+    pInfo->HintedBank.Value = 0;
+    // Segment 2 is bit 1 of a set. None to evict to: only an aperture segment may be named there.
+    pInfo->PreferredSegment.Value = 0;
+    pInfo->PreferredSegment.SegmentId0 = 2;
+    pInfo->SupportedReadSegmentSet = 2;
+    pInfo->SupportedWriteSegmentSet = 2;
+    pInfo->EvictionSegmentSet = 0;
+    pInfo->PhysicalAdapterIndex = 0;
+    pInfo->FlagsWddm2.Value = 0;
+    pInfo->pAllocationUsageHint = NULL;
+    pInfo->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s %p, %I64u bytes, flags 0x%X, blob %I64u\n",
+              __FUNCTION__,
+              pAllocation,
+              Memory.Size,
+              Memory.Flags,
+              Memory.BlobId));
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN IsSurfaceData(_In_reads_bytes_opt_(Size) CONST VOID *pPrivateData, UINT Size)
+{
+    PAGED_CODE();
+    return pPrivateData != NULL && Size >= sizeof(UINT) &&
+           *(CONST UINT UNALIGNED *)pPrivateData == VIOGPU_SURFACE_MAGIC;
+}
+
+NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter,
+                                           _Inout_ DXGKARG_CREATEALLOCATION *pCreateAllocation)
 {
     PAGED_CODE();
 
@@ -220,6 +305,16 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CR
     for (; Created < pCreateAllocation->NumAllocations; Created++)
     {
         DXGK_ALLOCATIONINFO *pInfo = &pCreateAllocation->pAllocationInfo[Created];
+        if (!IsSurfaceData(pInfo->pPrivateDriverData, pInfo->PrivateDriverDataSize))
+        {
+            VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+            Status = CreateMemory(pAdapter != NULL ? pAdapter->GetHost3D()->GetSharedSize() : 0, pInfo);
+            if (!NT_SUCCESS(Status))
+            {
+                break;
+            }
+            continue;
+        }
         VIOGPU_SURFACE Surface;
         if (!ReadSurface(pInfo->pPrivateDriverData, pInfo->PrivateDriverDataSize, &Surface))
         {
@@ -277,14 +372,21 @@ NTSTATUS APIENTRY VioGpu3DCreateAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_CR
     return Status;
 }
 
-NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_DESTROYALLOCATION *pDestroyAllocation)
+NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter,
+                                            _In_ CONST DXGKARG_DESTROYALLOCATION *pDestroyAllocation)
 {
     PAGED_CODE();
 
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     for (UINT i = 0; i < pDestroyAllocation->NumAllocations; i++)
     {
         DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, pDestroyAllocation->pAllocationList[i]));
-        delete reinterpret_cast<VioGpuAllocation *>(pDestroyAllocation->pAllocationList[i]);
+        VioGpuAllocation *pAllocation = reinterpret_cast<VioGpuAllocation *>(pDestroyAllocation->pAllocationList[i]);
+        if (!pAllocation->IsSurface() && pAdapter != NULL)
+        {
+            pAdapter->GetHost3D()->DestroyMemory(pAllocation->GetMemory());
+        }
+        delete pAllocation;
     }
     return STATUS_SUCCESS;
 }
@@ -293,9 +395,13 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
 {
     PAGED_CODE();
 
-    CONST VIOGPU_SURFACE *pSurface =
-        reinterpret_cast<VioGpuAllocation *>(pDescribeAllocation->hAllocation)->GetSurface();
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, pDescribeAllocation->hAllocation));
+    VioGpuAllocation *pAllocation = reinterpret_cast<VioGpuAllocation *>(pDescribeAllocation->hAllocation);
+    CONST VIOGPU_SURFACE *pSurface = pAllocation->GetSurface();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, pAllocation));
+    if (!pAllocation->IsSurface())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     pDescribeAllocation->Width = pSurface->Width;
     pDescribeAllocation->Height = pSurface->Height;
@@ -308,12 +414,58 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
     return STATUS_SUCCESS;
 }
 
+// The memory of a program is made on the host here and not in VioGpu3DCreateAllocation, which does not know the device,
+// and so neither the context it belongs to.
+static NTSTATUS OpenMemory(BOOLEAN Create,
+                           _In_ CONST DXGK_OPENALLOCATIONINFO *pInfo,
+                           _Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
+{
+    PAGED_CODE();
+
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pOpen->pDevice->hAdapter)->GetAdapter();
+    if (pAdapter == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Create)
+    {
+        VIOGPU_CREATE_MEMORY Request;
+        if (!ReadMemoryRequest(pInfo->pPrivateDriverData, pInfo->PrivateDriverDataSize, &Request))
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        CONST UCHAR *pCommands = (CONST UCHAR *)pInfo->pPrivateDriverData + sizeof(Request);
+        NTSTATUS Status = pAdapter->GetHost3D()->CreateMemory(pOpen->pDevice,
+                                                              pOpen->pAllocation->GetMemory(),
+                                                              pCommands,
+                                                              Request.CmdSize);
+        if (!NT_SUCCESS(Status))
+        {
+            return Status == STATUS_INSUFFICIENT_RESOURCES ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+        }
+    }
+    pOpen->IsAttached = pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pOpen->pAllocation->GetMemory(), TRUE);
+    return STATUS_SUCCESS;
+}
+
+static void CloseOpened(_In_ VIOGPU_OPEN_ALLOCATION *pOpen)
+{
+    PAGED_CODE();
+
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pOpen->pDevice->hAdapter)->GetAdapter();
+    if (pOpen->IsAttached && pAdapter != NULL)
+    {
+        pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pOpen->pAllocation->GetMemory(), FALSE);
+    }
+    delete pOpen;
+}
+
 NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation)
 {
     PAGED_CODE();
 
-    PDXGKRNL_INTERFACE pDxgkInterface =
-        reinterpret_cast<VioGpuDod *>(reinterpret_cast<VIOGPU3D_DEVICE *>(hDevice)->hAdapter)->GetDxgkInterface();
+    VIOGPU3D_DEVICE *pDevice = reinterpret_cast<VIOGPU3D_DEVICE *>(hDevice);
+    PDXGKRNL_INTERFACE pDxgkInterface = reinterpret_cast<VioGpuDod *>(pDevice->hAdapter)->GetDxgkInterface();
 
     NTSTATUS Status = STATUS_SUCCESS;
     UINT Opened = 0;
@@ -329,8 +481,8 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
         DXGKARGCB_GETHANDLEDATA HandleData = {};
         HandleData.hObject = pInfo->hAllocation;
         HandleData.Type = DXGK_HANDLE_ALLOCATION;
-        // DxgkCbGetHandleData is refused from WDDM 2.0. The object is ours: it lasts until DxgkDdiDestroyAllocation, which
-        // comes after every DxgkDdiCloseAllocation, so it can be kept past the release.
+        // DxgkCbGetHandleData is refused from WDDM 2.0. The object is ours: it lasts until DxgkDdiDestroyAllocation,
+        // which comes after every DxgkDdiCloseAllocation, so it can be kept past the release.
         DXGKARGCB_RELEASEHANDLEDATA Release = {};
         Release.Type = DXGK_HANDLE_ALLOCATION;
         pOpen->pAllocation = reinterpret_cast<VioGpuAllocation *>(
@@ -345,6 +497,17 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
             Status = STATUS_INVALID_HANDLE;
             break;
         }
+        pOpen->pDevice = pDevice;
+        pOpen->IsAttached = FALSE;
+        if (!pOpen->pAllocation->IsSurface())
+        {
+            Status = OpenMemory(pOpenAllocation->Flags.Create, pInfo, pOpen);
+            if (!NT_SUCCESS(Status))
+            {
+                delete pOpen;
+                break;
+            }
+        }
         pInfo->hDeviceSpecificAllocation = pOpen;
         DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p as %p\n", __FUNCTION__, pOpen->pAllocation, pOpen));
     }
@@ -354,8 +517,8 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
         while (Opened > 0)
         {
             Opened--;
-            delete reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(
-                pOpenAllocation->pOpenAllocation[Opened].hDeviceSpecificAllocation);
+            CloseOpened(reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(
+                pOpenAllocation->pOpenAllocation[Opened].hDeviceSpecificAllocation));
             pOpenAllocation->pOpenAllocation[Opened].hDeviceSpecificAllocation = NULL;
         }
     }
@@ -369,7 +532,7 @@ NTSTATUS APIENTRY VioGpu3DCloseAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_
     for (UINT i = 0; i < pCloseAllocation->NumAllocations; i++)
     {
         DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, pCloseAllocation->pOpenHandleList[i]));
-        delete reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(pCloseAllocation->pOpenHandleList[i]);
+        CloseOpened(reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(pCloseAllocation->pOpenHandleList[i]));
     }
     return STATUS_SUCCESS;
 }

@@ -29,9 +29,11 @@
 
 #pragma once
 #include "helper.h"
+#include "viogpum.h"
 
 // The surfaces Windows makes: the primary of each source, and the shadow and staging ones it copies through. They are
-// in the memory of the guest only; the host is not told about them yet.
+// in the memory of the guest only; the host is not told about them yet. And the memory of the programs, which is on
+// the host only: nothing of it is seen from the guest yet.
 //
 // After the VioGpuAllocation of the viogpu3d of Max (max8rr8),
 // https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943. What describes a surface is not tied to the
@@ -59,6 +61,17 @@ struct VIOGPU_SURFACE
     D3DDDI_RATIONAL RefreshRate;
 };
 
+// Memory of a program. Its number on the host is 0 until a device with a context opens the allocation that it creates.
+struct VIOGPU_MEMORY
+{
+    UINT Flags;
+    ULONGLONG BlobId;
+    ULONGLONG Size;
+    // Set once, by VioGpuHost3D::CreateMemory, before the allocation is known to the program.
+    UINT ResourceId;
+    LONG Epoch;
+};
+
 class VioGpuAllocation
 {
   public:
@@ -67,12 +80,31 @@ class VioGpuAllocation
         m_Address.QuadPart = 0;
         m_pMdl = NULL;
         m_Held = 0;
+        m_IsSurface = TRUE;
+        RtlZeroMemory(&m_Memory, sizeof(m_Memory));
+    }
+    VioGpuAllocation(_In_ CONST VIOGPU_MEMORY *pMemory) : m_Memory(*pMemory)
+    {
+        m_Address.QuadPart = 0;
+        m_pMdl = NULL;
+        m_Held = 0;
+        m_IsSurface = FALSE;
+        RtlZeroMemory(&m_Surface, sizeof(m_Surface));
     }
     ~VioGpuAllocation(void)
     {
         ClearPages();
     }
 
+    // A surface of Windows, or else memory of a program.
+    BOOLEAN IsSurface(void) const
+    {
+        return m_IsSurface;
+    }
+    VIOGPU_MEMORY *GetMemory(void)
+    {
+        return &m_Memory;
+    }
     CONST VIOGPU_SURFACE *GetSurface(void) const
     {
         return &m_Surface;
@@ -109,7 +141,9 @@ class VioGpuAllocation
     }
 
   private:
+    BOOLEAN m_IsSurface;
     VIOGPU_SURFACE m_Surface;
+    VIOGPU_MEMORY m_Memory;
     PHYSICAL_ADDRESS m_Address;
     // Our own description of its pages: how long the one of Windows lasts is not documented.
     PMDL m_pMdl;
@@ -117,9 +151,13 @@ class VioGpuAllocation
 };
 
 // An allocation opened by a device.
+struct VIOGPU3D_DEVICE;
 struct VIOGPU_OPEN_ALLOCATION
 {
     VioGpuAllocation *pAllocation;
+    VIOGPU3D_DEVICE *pDevice;
+    // The context of the device uses the resource on the host (VioGpuHost3D::AttachMemory).
+    BOOLEAN IsAttached;
 };
 
 // A device, whose parent is the adapter.

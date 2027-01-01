@@ -227,6 +227,7 @@ typedef struct virtio_gpu_resource_detach_backing
 
 /* VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, followed by nr_entries memory entries */
 #define VIRTIO_GPU_BLOB_MEM_GUEST          0x0001
+#define VIRTIO_GPU_BLOB_MEM_HOST3D         0x0002
 #define VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE  0x0001
 #define VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE 0x0002
 #pragma pack(1)
@@ -402,6 +403,26 @@ typedef struct virtio_gpu_ctx_destroy
 {
     GPU_CTRL_HDR hdr;
 } GPU_CMD_CTX_DESTROY, *PGPU_CMD_CTX_DESTROY;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE and VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, for the context hdr.ctx_id */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_resource
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+} GPU_CMD_CTX_RESOURCE, *PGPU_CMD_CTX_RESOURCE;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_SUBMIT_3D, followed by size bytes for the context hdr.ctx_id */
+#pragma pack(1)
+typedef struct virtio_gpu_cmd_submit
+{
+    GPU_CTRL_HDR hdr;
+    ULONG size;
+    ULONG padding;
+} GPU_CMD_SUBMIT, *PGPU_CMD_SUBMIT;
 #pragma pack()
 
 /* A capset id names a protocol of the host; the specification numbers them from 1 to 63. */

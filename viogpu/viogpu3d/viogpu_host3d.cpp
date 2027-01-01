@@ -246,6 +246,17 @@ NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                        (VIOGPU_CTX_INIT_REQ *)pData);
                 break;
             }
+        case VIOGPU_RES_QUERY:
+            {
+                if (Size < sizeof(VIOGPU_RES_INFO_REQ) || pEscape->hDevice == NULL)
+                {
+                    Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                Status = QueryMemory(reinterpret_cast<VIOGPU3D_DEVICE *>(pEscape->hDevice),
+                                     (VIOGPU_RES_INFO_REQ *)pData);
+                break;
+            }
         default:
             return STATUS_NOT_SUPPORTED;
     }
@@ -358,6 +369,119 @@ void VioGpuHost3D::DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice)
         pDevice->ContextId = 0;
     }
     ExReleaseFastMutex(&pDevice->Lock);
+}
+
+NTSTATUS VioGpuHost3D::CreateMemory(_Inout_ VIOGPU3D_DEVICE *pDevice,
+                                    _Inout_ VIOGPU_MEMORY *pMemory,
+                                    _In_reads_bytes_(CommandSize) CONST UCHAR *pCommands,
+                                    UINT CommandSize)
+{
+    PAGED_CODE();
+
+    VioGpuCommands *pHost = m_pAdapter->GetCommands();
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    UINT Id = 0;
+    ExAcquireFastMutex(&pDevice->Lock);
+    UINT ContextId = pDevice->ContextId;
+    if (ContextId != 0 && pDevice->Epoch == m_Epoch)
+    {
+        Id = m_pAdapter->GetResources()->NewId();
+        Status = CommandSize != 0 ? pHost->Submit3D(ContextId, pCommands, CommandSize) : STATUS_SUCCESS;
+        if (NT_SUCCESS(Status))
+        {
+            Status = pHost->ResourceCreateHostBlob(ContextId, Id, pMemory->Flags, pMemory->BlobId, pMemory->Size);
+            if (NT_SUCCESS(Status))
+            {
+                pMemory->ResourceId = Id;
+                pMemory->Epoch = pDevice->Epoch;
+            }
+            else if (Status == STATUS_IO_TIMEOUT)
+            {
+                // It may be made yet: the commands are run in order.
+                pHost->ResourceUnref(Id);
+            }
+        }
+    }
+    ExReleaseFastMutex(&pDevice->Lock);
+    DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+             ("3D: %s resource %u in context %u, %I64u bytes, command %u bytes, status 0x%X\n",
+              __FUNCTION__,
+              Id,
+              ContextId,
+              pMemory->Size,
+              CommandSize,
+              Status));
+    return Status;
+}
+
+// After a sleep the host has forgotten it already.
+void VioGpuHost3D::DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory)
+{
+    PAGED_CODE();
+
+    if (pMemory->ResourceId != 0)
+    {
+        BOOLEAN Gone = pMemory->Epoch != m_Epoch;
+        NTSTATUS Status = Gone ? STATUS_SUCCESS : m_pAdapter->GetCommands()->ResourceUnref(pMemory->ResourceId);
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s resource %u, gone already %d, status 0x%X\n",
+                  __FUNCTION__,
+                  pMemory->ResourceId,
+                  Gone,
+                  Status));
+        pMemory->ResourceId = 0;
+    }
+}
+
+BOOLEAN VioGpuHost3D::AttachMemory(_Inout_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_MEMORY *pMemory, BOOLEAN Attach)
+{
+    PAGED_CODE();
+
+    BOOLEAN Told = FALSE;
+    ExAcquireFastMutex(&pDevice->Lock);
+    if (pDevice->ContextId != 0 && pDevice->Epoch == m_Epoch && pMemory->ResourceId != 0 && pMemory->Epoch == m_Epoch)
+    {
+        Told = NT_SUCCESS(
+            m_pAdapter->GetCommands()->CtxAttachResource(pDevice->ContextId, pMemory->ResourceId, Attach));
+    }
+    ExReleaseFastMutex(&pDevice->Lock);
+    return Told;
+}
+
+NTSTATUS VioGpuHost3D::QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest)
+{
+    PAGED_CODE();
+
+    // What the allocation is for the device it is open on. A handle of another device of the program is refused.
+    PDXGKRNL_INTERFACE pDxgkInterface = m_pAdapter->GetDxgkInterface();
+    DXGKARGCB_GETHANDLEDATA HandleData = {};
+    HandleData.hObject = pRequest->ResHandle;
+    HandleData.Type = DXGK_HANDLE_ALLOCATION;
+    HandleData.Flags.DeviceSpecific = 1;
+    DXGKARGCB_RELEASEHANDLEDATA Release = {};
+    Release.Type = DXGK_HANDLE_ALLOCATION;
+    CONST VIOGPU_OPEN_ALLOCATION *pOpen = reinterpret_cast<CONST VIOGPU_OPEN_ALLOCATION *>(
+        pDxgkInterface->DxgkCbAcquireHandleData(&HandleData, &Release.ReleaseHandle));
+
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    if (pOpen != NULL && pOpen->pDevice == pDevice && !pOpen->pAllocation->IsSurface())
+    {
+        CONST VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
+        pRequest->Id = pMemory->ResourceId;
+        pRequest->IsBlob = TRUE;
+        pRequest->IsCreated = pMemory->ResourceId != 0 && pMemory->Epoch == m_Epoch;
+        pRequest->InfoValid = FALSE;
+        pRequest->BlobMem = VIOGPU_BLOB_MEM_HOST3D;
+        pRequest->BlobId = pMemory->BlobId;
+        pRequest->Size = pMemory->Size;
+        pRequest->UserVa = 0;
+        Status = STATUS_SUCCESS;
+    }
+    if (Release.ReleaseHandle != NULL)
+    {
+        pDxgkInterface->DxgkCbReleaseHandleData(Release);
+    }
+    return Status;
 }
 
 #pragma code_seg(pop)

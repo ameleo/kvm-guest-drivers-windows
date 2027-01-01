@@ -47,6 +47,13 @@ class VioGpuResources
     }
     NTSTATUS Create(UINT size, PPHYSICAL_ADDRESS pBar, UINT format, UINT Width, UINT Height, VioGpuObj **ppObj);
     NTSTATUS CreateBlob(UINT Width, UINT Height, VioGpuObj **ppObj);
+#if defined(VIOGPU3D)
+    // An ID for a resource made elsewhere: the host numbers them all together.
+    UINT NewId(void)
+    {
+        return m_Idr.GetId();
+    }
+#endif
     void Release(VioGpuObj *pObj);
     void Park(VioGpuObj *pObj);
     void FreeReleased(void);
