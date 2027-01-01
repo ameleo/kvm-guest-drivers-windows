@@ -152,6 +152,10 @@ NTSTATUS VioGpuDod::StartAdapter(_In_ DXGK_START_INFO *pDxgkStartInfo,
         RtlCopyMemory(&m_DxgkInterface, pDxgkInterface, pDxgkInterface->Size);
     }
 
+#if defined(VIOGPU3D)
+    m_AdapterLuid = pDxgkStartInfo->AdapterLuid;
+#endif
+
     RtlZeroMemory(&m_SystemDisplay, sizeof(m_SystemDisplay));
     m_SystemDisplay.DispInfo.TargetId = D3DDDI_ID_UNINITIALIZED;
 
@@ -2524,7 +2528,7 @@ NTSTATUS VioGpuDod::SetRegisterInfo(_In_ ULONG Id, _In_ DWORD MemSize)
     // reads them back, so a failure is none of the start's.
     DWORD HostVirgl = m_pHWDevice->HostOffers(VIRTIO_GPU_F_VIRGL);
     DWORD HostBlob = m_pHWDevice->HostOffers(VIRTIO_GPU_F_RESOURCE_BLOB);
-    DWORD UsesBlob = m_pHWDevice->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
+    DWORD UsesBlob = m_pHWDevice->ShowsGuestPages();
     DWORD Scanouts = m_pHWDevice->GetNumScanouts();
     WriteRegistryDWORD(DevInstRegKeyHandle, L"HostFeatureVirgl", &HostVirgl);
     WriteRegistryDWORD(DevInstRegKeyHandle, L"HostFeatureResourceBlob", &HostBlob);
@@ -2683,7 +2687,9 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
     // of them closes.
 #if defined(VIOGPU3D)
     m_Engine.Init(this);
-    VioGpuComponent *Components[] = {&m_Engine, &m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
+    m_Host3D.Init(this);
+    VioGpuComponent *Components[] =
+        {&m_Engine, &m_Host3D, &m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
 #else
     VioGpuComponent *Components[] = {&m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
 #endif
@@ -2829,6 +2835,15 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit(void)
         {
             AckFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
         }
+#if defined(VIOGPU3D)
+        else
+        {
+            // For 3D: blob resources are then the programs', never the frame buffers (ShowsGuestPages).
+            AckFeature(VIRTIO_GPU_F_VIRGL);
+            AckFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
+            AckFeature(VIRTIO_GPU_F_CONTEXT_INIT);
+        }
+#endif
         // Its bit is not assigned yet: negotiated only when the registry asks for larger cursors.
         if (m_pVioGpuDod->GetMaxCursorSizeSetting() > POINTER_SIZE)
         {

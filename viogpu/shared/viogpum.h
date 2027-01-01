@@ -107,6 +107,29 @@ typedef struct _VIOGPU_ESCAPE
 } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
 #pragma pack()
 
+// What viogpu3d answers to KMTQAITYPE_UMDRIVERPRIVATE, for its user-mode drivers. The layout is that of the viogpu3d of
+// Max (max8rr8) and of utmapp/viogpu-wddm, so that the drivers made for those read it too.
+#define VIOGPU_IAM 0x56696f475055 // "VioGPU"
+typedef struct _VIOGPU_ADAPTERINFO
+{
+    ULONGLONG IamVioGPU; // VIOGPU_IAM
+    struct
+    {
+        UINT Supports3d : 1; // contexts and blob resources
+        UINT HasShmem : 1;   // memory shared with the host
+        UINT Wddm2 : 1;      // virtual addresses of the GPU
+        UINT HwQueues : 1;
+        UINT HwQueuePresent : 1;
+        UINT VideoNode : 1;
+        UINT VideoEncodeNode : 1;
+        UINT Reserved : 25;
+    } Flags;
+    // A bit for each protocol the host has, 1 << its capset id, whether the driver knows it or not.
+    ULONGLONG SupportedCapsetIDs;
+    LUID AdapterLuid;
+} VIOGPU_ADAPTERINFO;
+C_ASSERT(sizeof(VIOGPU_ADAPTERINFO) == 32);
+
 // The layout helpers and drivers of other builds share. Helpers built before VIOGPU_GET_SOURCE_RESOLUTION send an
 // 8-byte VIOGPU_ESCAPE: the data of the escapes they know fits in it.
 C_ASSERT(sizeof(VIOGPU_DISP_MODE) == 4);

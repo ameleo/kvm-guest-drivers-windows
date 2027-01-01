@@ -135,6 +135,28 @@ NTSTATUS VioGpuCommands::GetEdid(UINT id, PGPU_RESP_EDID edid, PVIOGPU_COMPLETE 
     return status;
 }
 
+// Asks the host about one of the protocols it has, by its place in the host's list, from 0 to num_capsets - 1.
+NTSTATUS VioGpuCommands::GetCapsetInfo(UINT index, PGPU_RESP_CAPSET_INFO info)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_GET_CAPSET_INFO cmd = (PGPU_CMD_GET_CAPSET_INFO)AllocCmdResp(&vbuf,
+                                                                         sizeof(*cmd),
+                                                                         sizeof(*info),
+                                                                         VIRTIO_GPU_RESP_OK_CAPSET_INFO);
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_GET_CAPSET_INFO;
+    cmd->capset_index = index;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, info, sizeof(*info));
+}
+
 // Copies the EDID an answer to GET_EDID carries, which starts at its first byte, as many bytes as the host says it
 // returned and at most size. The rest of edid is cleared.
 BOOLEAN VioGpuCommands::CopyEdid(PGPU_RESP_EDID resp, PBYTE edid, ULONG size, PULONG copied)

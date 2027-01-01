@@ -42,6 +42,7 @@
 #include "viogpu_hostdisplays.h"
 #if defined(VIOGPU3D)
 #include "viogpu_engine.h"
+#include "viogpu_host3d.h"
 #endif
 
 #pragma pack(push)
@@ -100,6 +101,14 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return &m_Engine;
     }
+    VioGpuHost3D *GetHost3D(void)
+    {
+        return &m_Host3D;
+    }
+    UINT GetNumCapsets(void) const
+    {
+        return m_u32NumCapsets;
+    }
 #endif
     VioGpuVSync *GetVSync(void)
     {
@@ -126,6 +135,12 @@ class VioGpuAdapter : IVioGpuPCI
     BOOLEAN HasFeature(UINT Feature)
     {
         return virtio_is_feature_enabled(m_u64GuestFeatures, Feature);
+    }
+    // Frame buffers are shown from the guest's pages, as blob resources. Not with virgl: QEMU's device then only shows
+    // blob resources that virglrenderer made, and refuses these.
+    BOOLEAN ShowsGuestPages()
+    {
+        return HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB) && !HasFeature(VIRTIO_GPU_F_VIRGL);
     }
     // Whether the device offers a feature, negotiated or not.
     BOOLEAN HostOffers(UINT Feature)
@@ -238,6 +253,7 @@ class VioGpuAdapter : IVioGpuPCI
     VioGpuVSync m_VSync;
 #if defined(VIOGPU3D)
     VioGpuEngine m_Engine;
+    VioGpuHost3D m_Host3D;
 #endif
     VioGpuHelperChannel m_HelperChannel;
     VioGpuHostDisplays m_HostDisplays;
@@ -274,6 +290,9 @@ class VioGpuDod
 
     USHORT m_PersistentDispMode0Width;
     USHORT m_PersistentDispMode0Height;
+#if defined(VIOGPU3D)
+    LUID m_AdapterLuid;
+#endif
 
   public:
     VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject);
@@ -289,6 +308,11 @@ class VioGpuDod
     VioGpuAdapter *GetAdapter(void) const
     {
         return m_Flags.DriverStarted ? m_pHWDevice : NULL;
+    }
+    // What Windows named the adapter when it started the device.
+    LUID GetAdapterLuid(void) const
+    {
+        return m_AdapterLuid;
     }
 #endif
     BOOLEAN IsPointerEnabled() const

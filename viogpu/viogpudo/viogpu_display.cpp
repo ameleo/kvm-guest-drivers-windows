@@ -612,7 +612,7 @@ NTSTATUS VioGpuDisplayController::CreateFrameBuffer(UINT SourceId,
     UINT format = ColorFormat(VIOGPU_FRAMEBUFFER_FORMAT);
     VioGpuObj *pObj = NULL;
     NTSTATUS status;
-    if (m_pAdapter->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB))
+    if (m_pAdapter->ShowsGuestPages())
     {
         status = m_pAdapter->GetResources()->CreateBlob(Width, Height, &pObj);
         if (NT_SUCCESS(status))
@@ -676,7 +676,7 @@ NTSTATUS VioGpuDisplayController::TurnOffScanout(UINT ScanoutId)
     PAGED_CODE();
 
     VioGpuCommands *pCommands = m_pAdapter->GetCommands();
-    NTSTATUS status = m_pAdapter->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB)
+    NTSTATUS status = m_pAdapter->ShowsGuestPages()
                           ? pCommands->SetScanoutBlob(ScanoutId, 0, 0, 0, 0, 0, TRUE)
                           : pCommands->SetScanout(ScanoutId, 0, 0, 0, 0, 0, TRUE);
     m_Scanouts[ScanoutId].OffPending = !NT_SUCCESS(status);

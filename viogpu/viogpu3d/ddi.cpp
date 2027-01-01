@@ -198,14 +198,47 @@ static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapter
     return STATUS_SUCCESS;
 }
 
+// For the user-mode drivers, which find the host's protocols in it.
+static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+{
+    PAGED_CODE();
+
+    VioGpuDod *pVioGpuDod = reinterpret_cast<VioGpuDod *>(hAdapter);
+    VioGpuAdapter *pAdapter = pVioGpuDod->GetAdapter();
+    if (pAdapter == NULL || pQueryAdapterInfo->pOutputData == NULL ||
+        pQueryAdapterInfo->OutputDataSize < sizeof(VIOGPU_ADAPTERINFO))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    VIOGPU_ADAPTERINFO Info = {};
+    Info.IamVioGPU = VIOGPU_IAM;
+    Info.Flags.Supports3d = pAdapter->GetHost3D()->Has3D();
+    Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
+    Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
+    RtlCopyMemory(pQueryAdapterInfo->pOutputData, &Info, sizeof(Info));
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s 3D %d, protocols 0x%I64X\n", __FUNCTION__, Info.Flags.Supports3d, Info.SupportedCapsetIDs));
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
                                                   _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
     PAGED_CODE();
 
-    NTSTATUS Status = pQueryAdapterInfo->Type == DXGKQAITYPE_QUERYSEGMENT3
-                          ? QuerySegments(pQueryAdapterInfo)
-                          : VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+    NTSTATUS Status;
+    switch (pQueryAdapterInfo->Type)
+    {
+        case DXGKQAITYPE_UMDRIVERPRIVATE:
+            Status = QueryPrivate(hAdapter, pQueryAdapterInfo);
+            break;
+        case DXGKQAITYPE_QUERYSEGMENT3:
+            Status = QuerySegments(pQueryAdapterInfo);
+            break;
+        default:
+            Status = VioGpuDodQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+            break;
+    }
     if (NT_SUCCESS(Status) && pQueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS &&
         pQueryAdapterInfo->OutputDataSize >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, GpuEngineTopology))
     {

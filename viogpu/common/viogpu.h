@@ -344,9 +344,35 @@ typedef struct virtio_gpu_config
 #define VIRTIO_GPU_F_CURSOR_SIZE 6
 #pragma pack()
 
+/* VIRTIO_GPU_CMD_GET_CAPSET_INFO */
+#pragma pack(1)
+typedef struct virtio_gpu_cmd_get_capset_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_index;
+    ULONG padding;
+} GPU_CMD_GET_CAPSET_INFO, *PGPU_CMD_GET_CAPSET_INFO;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_CAPSET_INFO */
+#pragma pack(1)
+typedef struct virtio_gpu_resp_capset_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_id;
+    ULONG capset_max_version;
+    ULONG capset_max_size;
+    ULONG padding;
+} GPU_RESP_CAPSET_INFO, *PGPU_RESP_CAPSET_INFO;
+#pragma pack()
+
+/* A capset id names a protocol of the host; the specification numbers them from 1 to 63. */
+#define VIRTIO_GPU_MAX_CAPSET_ID   63
+
 #define VIRTIO_GPU_F_VIRGL         0
 #define VIRTIO_GPU_F_EDID          1
 #define VIRTIO_GPU_F_RESOURCE_BLOB 3
+#define VIRTIO_GPU_F_CONTEXT_INIT  4
 
 /* The causes the ISR records for the DPC (m_PendingWorks): the driver's own, not bits of the ISR status register. */
 #define ISR_REASON_DISPLAY 1

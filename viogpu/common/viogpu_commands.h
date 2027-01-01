@@ -63,6 +63,7 @@ class VioGpuCommands
     // The control ring.
     NTSTATUS GetDisplayInfo(PGPU_RESP_DISP_INFO info, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
     NTSTATUS GetEdid(UINT id, PGPU_RESP_EDID edid, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
+    NTSTATUS GetCapsetInfo(UINT index, PGPU_RESP_CAPSET_INFO info);
     NTSTATUS ResourceCreate2D(UINT res_id, UINT format, UINT width, UINT height);
     NTSTATUS ResourceUnref(UINT id, BOOLEAN wait = FALSE);
     NTSTATUS SetScanout(UINT scan_id, UINT res_id, UINT width, UINT height, UINT x, UINT y, BOOLEAN wait = FALSE);
