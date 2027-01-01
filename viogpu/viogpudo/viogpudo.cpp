@@ -393,7 +393,6 @@ NTSTATUS VioGpuDod::SetPowerState(_In_ ULONG HardwareUid,
 {
     PAGED_CODE();
 
-    UNREFERENCED_PARAMETER(ActionType);
     NTSTATUS Status = STATUS_SUCCESS;
 
     DbgPrint(TRACE_LEVEL_FATAL,
@@ -433,7 +432,7 @@ NTSTATUS VioGpuDod::SetPowerState(_In_ ULONG HardwareUid,
             m_AdapterPowerState = DevicePowerState;
         }
 
-        Status = m_pHWDevice->SetPowerState(&m_DeviceInfo, DevicePowerState);
+        Status = m_pHWDevice->SetPowerState(&m_DeviceInfo, DevicePowerState, ActionType);
         return Status;
     }
     return STATUS_SUCCESS;
@@ -2700,6 +2699,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
     }
     m_ComponentsStarted = 0;
     m_bComponentsOpen = FALSE;
+    m_bAsleep = FALSE;
     m_u64HostFeatures = 0;
     m_u64GuestFeatures = 0;
     m_u32NumCapsets = 0;
@@ -2929,18 +2929,96 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit(void)
     return status;
 }
 
-NTSTATUS VioGpuAdapter::SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo, DEVICE_POWER_STATE DevicePowerState)
+#if defined(VIOGPU3D)
+// How long the jobs of the programs, then the commands that close the components, may take to end before a sleep. The
+// documentation does not say that Windows waits for them, nor how long DxgkDdiSetPowerState may take.
+#define VIOGPU_SLEEP_JOBS_MS     1500
+#define VIOGPU_SLEEP_COMMANDS_MS 500
+
+BOOLEAN VioGpuAdapter::FallAsleep(void)
+{
+    PAGED_CODE();
+
+    // An interrupt line that the ISR does not acknowledge would stay raised.
+    if (!m_Host3D.KeepsStateInD3() || !IsMSIEnabled() || !m_bDeviceOpen || !m_bComponentsOpen)
+    {
+        return FALSE;
+    }
+    if (!m_Engine.WaitIdle(KeQueryInterruptTime() + VIOGPU_SLEEP_JOBS_MS * 10000ULL))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s the host still has jobs: the device is closed\n", __FUNCTION__));
+        return FALSE;
+    }
+    // The frame buffers and the cursor go as before a reset, and are made again.
+    m_Host3D.Keep();
+    CloseComponents();
+    ULONGLONG Deadline = KeQueryInterruptTime() + VIOGPU_SLEEP_COMMANDS_MS * 10000ULL;
+    if (!m_CtrlQueue.Sleep(Deadline) || !m_CursorQueue.Sleep(Deadline))
+    {
+        // An answer that comes during the sleep would be lost: the device cannot write to the ring then.
+        m_Host3D.Forget();
+        return FALSE;
+    }
+    SwitchInterrupts(FALSE);
+    KeFlushQueuedDpcs();
+    m_bAsleep = TRUE;
+    DbgPrint(TRACE_LEVEL_FATAL, ("%s the host keeps the device\n", __FUNCTION__));
+    return TRUE;
+}
+
+BOOLEAN VioGpuAdapter::WakeUp(void)
+{
+    PAGED_CODE();
+
+    if (!m_bAsleep)
+    {
+        return FALSE;
+    }
+    // The device takes DRIVER_OK away when Windows turns its bus mastering off. Without the other bits it was reset.
+    CONST UCHAR Needed = VIRTIO_CONFIG_S_DRIVER | VIRTIO_CONFIG_S_FEATURES_OK;
+    UCHAR State = virtio_get_status(&m_VioDev);
+    BOOLEAN Kept = State != 0xFF && (State & Needed) == Needed;
+    DbgPrint(TRACE_LEVEL_FATAL, ("%s status 0x%x: the device was %s\n", __FUNCTION__, State, Kept ? "kept" : "reset"));
+    if (!Kept)
+    {
+        m_Host3D.Forget();
+        VioGpuAdapterClose();
+        return FALSE;
+    }
+    m_bAsleep = FALSE;
+    SwitchInterrupts(TRUE);
+    if (!(State & VIRTIO_CONFIG_S_DRIVER_OK))
+    {
+        virtio_device_ready(&m_VioDev);
+    }
+    m_CtrlQueue.Wake();
+    m_CursorQueue.Wake();
+    return TRUE;
+}
+#endif
+
+NTSTATUS VioGpuAdapter::SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
+                                      DEVICE_POWER_STATE DevicePowerState,
+                                      POWER_ACTION ActionType)
 {
     PAGED_CODE();
 
     DbgPrint(TRACE_LEVEL_FATAL, ("---> %s DevicePowerState = %d\n", __FUNCTION__, DevicePowerState));
     UNREFERENCED_PARAMETER(pDeviceInfo);
+    UNREFERENCED_PARAMETER(ActionType);
 
     switch (DevicePowerState)
     {
         case PowerDeviceUnspecified:
         case PowerDeviceD0:
             {
+#if defined(VIOGPU3D)
+                if (WakeUp())
+                {
+                    OpenComponents();
+                    break;
+                }
+#endif
                 // DxgkDdiSetPowerState must not fail, so a device that does not come back only stays closed, and so
                 // do its components.
                 NTSTATUS status = VioGpuAdapterInit();
@@ -2958,6 +3036,13 @@ NTSTATUS VioGpuAdapter::SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo, DEVICE_POWE
         case PowerDeviceD2:
         case PowerDeviceD3:
             {
+#if defined(VIOGPU3D)
+                // Any other action, as a hibernation, ends what the host has.
+                if (DevicePowerState == PowerDeviceD3 && ActionType == PowerActionSleep && FallAsleep())
+                {
+                    break;
+                }
+#endif
                 // The reset drops every resource the host has: the frame buffers and the cursor go as their components
                 // close.
                 CloseComponents();
@@ -3122,7 +3207,12 @@ void VioGpuAdapter::VioGpuAdapterClose()
         // off the ISR returns at once, and flushing the DPCs lets those it queued finish before the queues hand the
         // commands left on the rings their outcome and the rings are deleted. At DISPATCH_LEVEL and above (only the
         // bugcheck flow, ResetToVgaMode) DPCs are not flushed, none run, and the commands stay on the rings.
-        virtio_device_reset(&m_VioDev);
+        // A sleeping device whose registers do not answer cannot be waited for; it does nothing more either.
+        if (!m_bAsleep || virtio_get_status(&m_VioDev) != 0xFF)
+        {
+            virtio_device_reset(&m_VioDev);
+        }
+        m_bAsleep = FALSE;
         SwitchInterrupts(FALSE);
         if (KeGetCurrentIrql() < DISPATCH_LEVEL)
         {

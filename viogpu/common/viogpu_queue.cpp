@@ -98,6 +98,8 @@ VioGpuQueue::VioGpuQueue()
     m_pVIODevice = NULL;
     m_pVirtQueue = NULL;
     m_FenceId = 0;
+    m_OnRing = 0;
+    m_Asleep = FALSE;
     m_Size = 0;
     m_bIndirect = FALSE;
     m_MaxPieces = 0;
@@ -154,6 +156,43 @@ void VioGpuQueue::Close(void)
     KeSetEvent(&m_Room, IO_NO_INCREMENT, FALSE);
 }
 
+BOOLEAN VioGpuQueue::Sleep(ULONGLONG Deadline)
+{
+    for (;;)
+    {
+        KIRQL SavedIrql;
+        Lock(&SavedIrql);
+        if (m_OnRing == 0)
+        {
+            m_Asleep = TRUE;
+        }
+        UINT OnRing = m_OnRing;
+        Unlock(SavedIrql);
+        if (OnRing == 0)
+        {
+            return TRUE;
+        }
+        if (KeQueryInterruptTime() >= Deadline)
+        {
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("%s: queue %d still has %u commands on the ring\n", __FUNCTION__, m_Index, OnRing));
+            return FALSE;
+        }
+        LARGE_INTEGER Pause;
+        Pause.QuadPart = -10000;
+        KeDelayExecutionThread(KernelMode, FALSE, &Pause);
+    }
+}
+
+void VioGpuQueue::Wake(void)
+{
+    KIRQL SavedIrql;
+    Lock(&SavedIrql);
+    m_Asleep = FALSE;
+    Kick();
+    Unlock(SavedIrql);
+}
+
 BOOLEAN VioGpuQueue::Init(_In_ VirtIODevice *pVIODevice,
                           _In_ struct virtqueue *pVirtQueue,
                           _In_ UINT index,
@@ -174,6 +213,8 @@ BOOLEAN VioGpuQueue::Init(_In_ VirtIODevice *pVIODevice,
     // page.
     m_bIndirect = indirect;
     m_MaxPieces = indirect ? min(m_Size, virtio_get_indirect_page_capacity()) : m_Size;
+    m_OnRing = 0;
+    m_Asleep = FALSE;
     m_pVirtQueue = pVirtQueue;
     DbgPrint(TRACE_LEVEL_INFORMATION,
              ("%s: queue %d has %u descriptors, indirect %d\n", __FUNCTION__, m_Index, m_Size, m_bIndirect));

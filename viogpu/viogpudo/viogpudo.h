@@ -150,7 +150,7 @@ class VioGpuAdapter : IVioGpuPCI
     UINT32 ReadConfigEvents(void);
     void ClearConfigEvents(UINT32 Events);
     BOOLEAN ModeFits(ULONG Width, ULONG Height);
-    NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo, DEVICE_POWER_STATE DevicePowerState);
+    NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo, DEVICE_POWER_STATE DevicePowerState, POWER_ACTION ActionType);
     NTSTATUS HWInit(PCM_RESOURCE_LIST pResList, DXGK_DISPLAY_INFORMATION *pDispInfo);
     BOOLEAN InterruptRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface, _In_ ULONG MessageNumber);
     VOID DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface);
@@ -213,6 +213,12 @@ class VioGpuAdapter : IVioGpuPCI
     void OpenComponents(void);
     void CloseComponents(void);
     void StopComponents(void);
+#if defined(VIOGPU3D)
+    // A sleep that the device goes through without a reset, when it can (VioGpuHost3D::KeepsStateInD3): what the host
+    // has for the programs stays. FALSE when the device has to be closed, or opened, as usual.
+    BOOLEAN FallAsleep(void);
+    BOOLEAN WakeUp(void);
+#endif
 
   private:
     VioGpuDod *m_pVioGpuDod;
@@ -246,6 +252,8 @@ class VioGpuAdapter : IVioGpuPCI
     // The device is open between VioGpuAdapterInit and VioGpuAdapterClose, which run in level 3 DDIs,
     // DxgkDdiStopDeviceAndReleasePostDisplayOwnership or the bugcheck flow.
     BOOLEAN m_bDeviceOpen;
+    // Between FallAsleep and WakeUp: the device is open, but it may not answer, not even for its registers.
+    BOOLEAN m_bAsleep;
     void SwitchInterrupts(BOOLEAN On);
     static BOOLEAN InterruptsOnCb(PVOID Context);
     static BOOLEAN InterruptsOffCb(PVOID Context);

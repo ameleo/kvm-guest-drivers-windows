@@ -72,6 +72,8 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Capsets = 0;
     m_SharedAddress.QuadPart = 0;
     m_SharedSize = 0;
+    m_KeepsStateInD3 = FALSE;
+    m_Kept = FALSE;
     m_Epoch = 1;
     m_ContextIds.Init(1);
     ExInitializeFastMutex(&m_PlacesLock);
@@ -81,7 +83,7 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
 NTSTATUS VioGpuHost3D::Start(void)
 {
     PAGED_CODE();
-    FindSharedMemory();
+    ReadCapabilities();
     if (m_SharedSize != 0)
     {
         ULONG Pages = (ULONG)min(m_SharedSize >> PAGE_SHIFT, (ULONGLONG)MAXLONG);
@@ -110,7 +112,7 @@ void VioGpuHost3D::Stop(void)
     }
 }
 
-void VioGpuHost3D::FindSharedMemory(void)
+void VioGpuHost3D::ReadCapabilities(void)
 {
     PAGED_CODE();
 
@@ -132,38 +134,53 @@ void VioGpuHost3D::FindSharedMemory(void)
     }
 
     // Each capability is at least a multiple of four bytes, which bounds their number.
+    BOOLEAN HasShared = FALSE;
     UCHAR Offset = pHeader->u.type0.CapabilitiesPtr & ~3;
     for (UINT i = 0; i < sizeof(Config) / 4 && Offset >= sizeof(PCI_COMMON_HEADER); i++)
     {
         CONST VIRTIO_SHARED_MEMORY_CAP *pCap = (CONST VIRTIO_SHARED_MEMORY_CAP *)&Config[Offset];
-        if (Offset + sizeof(*pCap) <= sizeof(Config) && pCap->Vendor == PCI_CAPABILITY_ID_VENDOR_SPECIFIC &&
-            pCap->Length >= sizeof(*pCap) && pCap->Type == VIRTIO_PCI_CAP_SHARED_MEMORY &&
-            pCap->Id == VIRTIO_GPU_SHM_HOST_VISIBLE && pCap->Bar < PCI_TYPE0_ADDRESSES)
+        if (!HasShared && Offset + sizeof(*pCap) <= sizeof(Config) &&
+            pCap->Vendor == PCI_CAPABILITY_ID_VENDOR_SPECIFIC && pCap->Length >= sizeof(*pCap) &&
+            pCap->Type == VIRTIO_PCI_CAP_SHARED_MEMORY && pCap->Id == VIRTIO_GPU_SHM_HOST_VISIBLE &&
+            pCap->Bar < PCI_TYPE0_ADDRESSES)
         {
-            CPciBar *pBar = m_pAdapter->GetPciResources()->GetPciBar(pCap->Bar);
-            ULONGLONG Start = pCap->Offset | ((ULONGLONG)pCap->OffsetHigh << 32);
-            ULONGLONG Size = pCap->Size | ((ULONGLONG)pCap->SizeHigh << 32);
-            BOOLEAN Usable = Size != 0 && Start <= pBar->GetSize() && Size <= pBar->GetSize() - Start &&
-                             BYTE_OFFSET(Start) == 0 && BYTE_OFFSET(Size) == 0;
-            DbgPrint(Usable ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-                     ("3D: %s %I64u bytes at 0x%I64X of BAR %u, which is at 0x%I64X with %I64u: %s\n",
-                      __FUNCTION__,
-                      Size,
-                      Start,
-                      pCap->Bar,
-                      pBar->GetPA().QuadPart,
-                      pBar->GetSize(),
-                      Usable ? "taken" : "not taken"));
-            if (Usable)
-            {
-                m_SharedAddress.QuadPart = pBar->GetPA().QuadPart + (LONGLONG)Start;
-                m_SharedSize = Size;
-            }
-            return;
+            HasShared = TRUE;
+            UseSharedMemory(pCap);
+        }
+        else if (pCap->Vendor == PCI_CAPABILITY_ID_POWER_MANAGEMENT &&
+                 Offset + sizeof(PCI_PM_CAPABILITY) <= sizeof(Config))
+        {
+            m_KeepsStateInD3 = ((CONST PCI_PM_CAPABILITY *)pCap)->PMCSR.ControlStatus.NoSoftReset != 0;
         }
         Offset = Config[Offset + 1] & ~3;
     }
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s the device has none\n", __FUNCTION__));
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s shared memory %d, state kept in D3 %d\n", __FUNCTION__, HasShared, m_KeepsStateInD3));
+}
+
+void VioGpuHost3D::UseSharedMemory(_In_ CONST VIRTIO_SHARED_MEMORY_CAP *pCap)
+{
+    PAGED_CODE();
+
+    CPciBar *pBar = m_pAdapter->GetPciResources()->GetPciBar(pCap->Bar);
+    ULONGLONG Start = pCap->Offset | ((ULONGLONG)pCap->OffsetHigh << 32);
+    ULONGLONG Size = pCap->Size | ((ULONGLONG)pCap->SizeHigh << 32);
+    BOOLEAN Usable = Size != 0 && Start <= pBar->GetSize() && Size <= pBar->GetSize() - Start &&
+                     BYTE_OFFSET(Start) == 0 && BYTE_OFFSET(Size) == 0;
+    DbgPrint(Usable ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+             ("3D: %s %I64u bytes at 0x%I64X of BAR %u, which is at 0x%I64X with %I64u: %s\n",
+              __FUNCTION__,
+              Size,
+              Start,
+              pCap->Bar,
+              pBar->GetPA().QuadPart,
+              pBar->GetSize(),
+              Usable ? "taken" : "not taken"));
+    if (Usable)
+    {
+        m_SharedAddress.QuadPart = pBar->GetPA().QuadPart + (LONGLONG)Start;
+        m_SharedSize = Size;
+    }
 }
 
 BOOLEAN VioGpuHost3D::Has3D(void) const
@@ -176,6 +193,12 @@ BOOLEAN VioGpuHost3D::Has3D(void) const
 void VioGpuHost3D::Open(void)
 {
     PAGED_CODE();
+
+    if (m_Kept)
+    {
+        m_Kept = FALSE;
+        return;
+    }
 
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s virgl %d, blob %d, context init %d, %u protocols\n",
@@ -227,6 +250,16 @@ void VioGpuHost3D::Open(void)
 void VioGpuHost3D::Close(void)
 {
     PAGED_CODE();
+    if (!m_Kept)
+    {
+        Forget();
+    }
+}
+
+void VioGpuHost3D::Forget(void)
+{
+    PAGED_CODE();
+    m_Kept = FALSE;
     InterlockedExchange64(&m_Capsets, 0);
     InterlockedIncrement(&m_Epoch);
 }

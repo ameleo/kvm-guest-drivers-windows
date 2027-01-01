@@ -242,6 +242,11 @@ class VioGpuQueue
                  _In_ UINT index,
                  _In_ BOOLEAN indirect);
     void Close(void);
+    // Before a sleep that the device goes through as it is: once the device has answered every command, until Deadline,
+    // interrupt time in 100 ns units. From then on the device is not told of new commands, which wait on the ring for
+    // Wake. FALSE when the device still has some. At PASSIVE_LEVEL.
+    BOOLEAN Sleep(ULONGLONG Deadline);
+    void Wake(void);
     VOID DisableInterrupt(void)
     {
         if (m_pVirtQueue)
@@ -290,21 +295,32 @@ class VioGpuQueue
                _In_ ULONGLONG phys_indirect)
     {
         // Only on an open queue (AddWait): a closed one adds nothing, a failure like a full ring's.
-        return m_pVirtQueue ? virtqueue_add_buf(m_pVirtQueue, sg, out_num, in_num, data, va_indirect, phys_indirect)
-                            : -1;
+        int ret = m_pVirtQueue
+                      ? virtqueue_add_buf(m_pVirtQueue, sg, out_num, in_num, data, va_indirect, phys_indirect)
+                      : -1;
+        if (ret >= 0)
+        {
+            m_OnRing++;
+        }
+        return ret;
     }
     void *GetBuf(_Out_ UINT *len)
     {
         if (m_pVirtQueue)
         {
-            return virtqueue_get_buf(m_pVirtQueue, len);
+            void *data = virtqueue_get_buf(m_pVirtQueue, len);
+            if (data != NULL)
+            {
+                m_OnRing--;
+            }
+            return data;
         }
         *len = 0;
         return NULL;
     }
     void Kick()
     {
-        if (m_pVirtQueue)
+        if (m_pVirtQueue && !m_Asleep)
         {
             virtqueue_kick_always(m_pVirtQueue);
         }
@@ -330,6 +346,9 @@ class VioGpuQueue
     KSPIN_LOCK m_SpinLock;
     // The last fence ID given, under m_SpinLock.
     ULONG64 m_FenceId;
+    // Under m_SpinLock: the commands on the ring, and whether the device sleeps.
+    UINT m_OnRing;
+    BOOLEAN m_Asleep;
     // The ring's descriptors, whether the device takes indirect ones, and the most pieces a command may have.
     UINT m_Size;
     BOOLEAN m_bIndirect;

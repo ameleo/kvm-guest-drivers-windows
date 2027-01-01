@@ -239,6 +239,8 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
         pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + Stride);
         RtlZeroMemory(pSegment, sizeof(*pSegment));
         pSegment->Flags.CpuVisible = TRUE;
+        // Nothing to save before a sleep.
+        pSegment->Flags.PreservedDuringStandby = pAdapter->GetHost3D()->KeepsStateInD3();
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
         pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
         pSegment->Size = (SIZE_T)SharedSize;

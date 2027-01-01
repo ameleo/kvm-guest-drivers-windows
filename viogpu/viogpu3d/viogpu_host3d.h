@@ -47,7 +47,7 @@ struct VIOGPU_OPEN_ALLOCATION;
 // at, each at a place the driver chooses. A program only sees the pages of its own.
 //
 // A component of its adapter: the list is read each time the device opens, as the host may not be the same after a
-// sleep.
+// sleep, unless the device was kept as it was (Keep).
 //
 // After the viogpu3d of Max (max8rr8), https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943, and
 // utmapp/viogpu-wddm.
@@ -78,6 +78,19 @@ class VioGpuHost3D : public VioGpuComponent
     {
         return m_SharedSize;
     }
+    // The device keeps its state in D3, as No_Soft_Reset in its PCI power management capability says: what the host
+    // has is still there after a sleep. Else going to D0 resets it.
+    BOOLEAN KeepsStateInD3(void) const
+    {
+        return m_KeepsStateInD3;
+    }
+    // The next Close, and the Open after it, leave everything as it is: the device is not reset between them.
+    void Keep(void)
+    {
+        m_Kept = TRUE;
+    }
+    // The host has lost everything, or is about to.
+    void Forget(void);
 
     // The escapes of the user-mode drivers. STATUS_NOT_SUPPORTED for one that is not theirs.
     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
@@ -110,7 +123,8 @@ class VioGpuHost3D : public VioGpuComponent
     static BOOLEAN CloseWindow(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen);
 
   private:
-    void FindSharedMemory(void);
+    void ReadCapabilities(void);
+    void UseSharedMemory(_In_ CONST struct VIRTIO_SHARED_MEMORY_CAP *pCap);
     BOOLEAN HasCapset(UINT Id) const
     {
         return Id != 0 && Id <= VIRTIO_GPU_MAX_CAPSET_ID && (GetCapsets() & (1ULL << Id)) != 0;
@@ -138,6 +152,8 @@ class VioGpuHost3D : public VioGpuComponent
     volatile LONG64 m_Capsets;
     PHYSICAL_ADDRESS m_SharedAddress;
     ULONGLONG m_SharedSize;
+    BOOLEAN m_KeepsStateInD3;
+    BOOLEAN m_Kept;
     // The pages of the shared memory that are taken, a bit each, under the lock.
     FAST_MUTEX m_PlacesLock;
     RTL_BITMAP m_Places;

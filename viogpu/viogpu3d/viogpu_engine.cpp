@@ -496,6 +496,14 @@ void VioGpuEngine::Run(void)
     }
 }
 
+BOOLEAN VioGpuEngine::WaitIdle(ULONGLONG Deadline)
+{
+    ULONGLONG Now = KeQueryInterruptTime();
+    LARGE_INTEGER Timeout;
+    Timeout.QuadPart = Deadline > Now ? -(LONGLONG)(Deadline - Now) : 0;
+    return KeWaitForSingleObject(&m_Idle, Executive, KernelMode, FALSE, &Timeout) == STATUS_SUCCESS;
+}
+
 void VioGpuEngine::Reset(void)
 {
     LIST_ENTRY Dropped;
