@@ -272,6 +272,13 @@ class VioGpuDod
     {
         return m_Flags.DriverStarted;
     }
+#if defined(VIOGPU3D)
+    // NULL unless the driver is active.
+    VioGpuAdapter *GetAdapter(void) const
+    {
+        return m_Flags.DriverStarted ? m_pHWDevice : NULL;
+    }
+#endif
     BOOLEAN IsPointerEnabled() const
     {
         return m_Flags.PointerEnabled;

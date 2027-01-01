@@ -63,9 +63,14 @@ static DXGKDDI_SUBMITCOMMAND VioGpu3DSubmitCommand;
 static DXGKDDI_PREEMPTCOMMAND VioGpu3DPreemptCommand;
 static DXGKDDI_QUERYCURRENTFENCE VioGpu3DQueryCurrentFence;
 static DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3DSetVidPnSourceAddress;
+static DXGKDDI_COMMITVIDPN VioGpu3DCommitVidPn;
 static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
 static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
+
+// The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
+#define APERTURE_SEGMENT_ID      1
+#define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
 
 // The warnings are in the traces a test package has on.
 #define TRACE_CALL() DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__))
@@ -106,7 +111,6 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiRecommendFunctionalVidPn = VioGpuDodRecommendFunctionalVidPn;
     InitialData.DxgkDdiEnumVidPnCofuncModality = VioGpuDodEnumVidPnCofuncModality;
     InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpuDodSetVidPnSourceVisibility;
-    InitialData.DxgkDdiCommitVidPn = VioGpuDodCommitVidPn;
     InitialData.DxgkDdiUpdateActiveVidPnPresentPath = VioGpuDodUpdateActiveVidPnPresentPath;
     InitialData.DxgkDdiRecommendMonitorModes = VioGpuDodRecommendMonitorModes;
     InitialData.DxgkDdiQueryVidPnHWCapability = VioGpuDodQueryVidPnHWCapability;
@@ -138,6 +142,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiPreemptCommand = VioGpu3DPreemptCommand;
     InitialData.DxgkDdiQueryCurrentFence = VioGpu3DQueryCurrentFence;
     InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
+    InitialData.DxgkDdiCommitVidPn = VioGpu3DCommitVidPn;
     InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
     InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
@@ -180,14 +185,14 @@ static NTSTATUS QuerySegments(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapter
     }
 
     // Segments are numbered from 1.
-    pSegmentInfo->PagingBufferSegmentId = 1;
+    pSegmentInfo->PagingBufferSegmentId = APERTURE_SEGMENT_ID;
     pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
     pSegmentInfo->PagingBufferPrivateDataSize = 0;
 
     RtlZeroMemory(pSegment, sizeof(*pSegment));
     pSegment->Flags.Aperture = TRUE;
     pSegment->Flags.CacheCoherent = TRUE;
-    pSegment->BaseAddress.QuadPart = 0xC0000000;
+    pSegment->BaseAddress.QuadPart = APERTURE_SEGMENT_ADDRESS;
     pSegment->Size = 256 * 1024 * PAGE_SIZE;
     pSegment->CommitLimit = pSegment->Size;
     return STATUS_SUCCESS;
@@ -310,14 +315,64 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
     return STATUS_SUCCESS;
 }
 
-// Any error but the two it names is a bugcheck. Nothing is done: the host does not read the pages of the segment yet,
-// so there is nowhere to map them. To be written with the first thing that reads them.
+// Any error but the two it names is a bugcheck. The host does not read the pages of the segment yet, so there is nowhere
+// to map them: only the address of a surface is kept. To be written with the first thing that reads them.
 static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s operation %d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
+
+    PHYSICAL_ADDRESS Address = {};
+    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT)
+    {
+        // Without an allocation, it is a buffer of Windows. Another part of a surface mapped in parts says nothing of
+        // where it starts.
+        if (pBuildPagingBuffer->MapApertureSegment.hAllocation != NULL &&
+            pBuildPagingBuffer->MapApertureSegment.MdlOffset == 0)
+        {
+            Address.QuadPart = APERTURE_SEGMENT_ADDRESS +
+                               (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
+            reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->MapApertureSegment.hAllocation)
+                ->SetAddress(Address);
+        }
+    }
+    else if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT)
+    {
+        if (pBuildPagingBuffer->UnmapApertureSegment.hAllocation != NULL)
+        {
+            reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation)
+                ->SetAddress(Address);
+        }
+    }
     return STATUS_SUCCESS;
+}
+
+// Gives the VSync the address of the primary the source displays, which Windows expects in each one. It is where
+// Windows mapped the primary in the segment, until DxgkDdiSetVidPnSourceAddress names one: what to report before that
+// is not documented. Before the commit, which may start the VSync.
+static NTSTATUS APIENTRY VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter,
+                                             _In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn)
+{
+    PAGED_CODE();
+
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter != NULL && pCommitVidPn->hPrimaryAllocation != NULL)
+    {
+        PHYSICAL_ADDRESS Address =
+            reinterpret_cast<VioGpuAllocation *>(pCommitVidPn->hPrimaryAllocation)->GetAddress();
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s source %u, primary %p at 0x%I64X\n",
+                  __FUNCTION__,
+                  pCommitVidPn->AffectedVidPnSourceId,
+                  pCommitVidPn->hPrimaryAllocation,
+                  Address.QuadPart));
+        if (Address.QuadPart != 0)
+        {
+            pAdapter->GetVSync()->SetSourceAddress(pCommitVidPn->AffectedVidPnSourceId, Address);
+        }
+    }
+    return VioGpuDodCommitVidPn(hAdapter, pCommitVidPn);
 }
 
 // No user-mode driver comes with this one, so no command buffer is known.
@@ -387,10 +442,20 @@ static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE, _In_ CONST DX
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE,
+static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
                                                        _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s source %u\n", __FUNCTION__, pSetVidPnSourceAddress->VidPnSourceId));
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s source %u at 0x%I64X\n",
+              __FUNCTION__,
+              pSetVidPnSourceAddress->VidPnSourceId,
+              pSetVidPnSourceAddress->PrimaryAddress.QuadPart));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetVSync()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
+                                               pSetVidPnSourceAddress->PrimaryAddress);
+    }
     return STATUS_SUCCESS;
 }
 

@@ -78,6 +78,12 @@ VioGpuVSync::VioGpuVSync(void)
         m_Source[TargetId] = D3DDDI_ID_UNINITIALIZED;
         m_Lines[TargetId] = 0;
     }
+#if defined(VIOGPU3D)
+    for (UINT SourceId = 0; SourceId < MAX_VIEWS; ++SourceId)
+    {
+        m_Address[SourceId] = 0;
+    }
+#endif
 }
 
 // Makes the timer, before the device first opens: a driver that reports VSync has to report it, and a start fails
@@ -238,7 +244,17 @@ NTSTATUS VioGpuVSync::GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
 PAGED_CODE_SEG_END
 
 // Non-paged from here: Tick runs at DISPATCH_LEVEL, Notify at the device's interrupt level.
-//
+
+#if defined(VIOGPU3D)
+void VioGpuVSync::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address)
+{
+    if (SourceId < MAX_VIEWS)
+    {
+        InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
+    }
+}
+#endif
+
 // The timer's callback. dxgkrnl takes DxgkCbNotifyInterrupt at the device's interrupt level only, from the message it
 // was told about: the VSync is reported under that message's interrupt lock, as the ISR would. VSyncs that cannot be
 // reported are counted: the first is logged, and the count when one is reported again or the timer stops.
@@ -311,8 +327,21 @@ BOOLEAN VioGpuVSync::Notify(_In_opt_ PVOID Context)
         if (pThis->m_Lines[TargetId] != 0)
         {
             DXGKARGCB_NOTIFY_INTERRUPT_DATA NotifyInterrupt = {};
+#if defined(VIOGPU3D)
+            // A commit may take the source away meanwhile. Windows does not take a NULL address.
+            UINT SourceId = pThis->m_Source[TargetId];
+            LONG64 Address = SourceId < MAX_VIEWS ? InterlockedCompareExchange64(&pThis->m_Address[SourceId], 0, 0) : 0;
+            if (Address == 0)
+            {
+                continue;
+            }
+            NotifyInterrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+            NotifyInterrupt.CrtcVsync.VidPnTargetId = TargetId;
+            NotifyInterrupt.CrtcVsync.PhysicalAddress.QuadPart = Address;
+#else
             NotifyInterrupt.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
             NotifyInterrupt.DisplayOnlyVsync.VidPnTargetId = TargetId;
+#endif
             pDxgkInterface->DxgkCbNotifyInterrupt(pDxgkInterface->DeviceHandle, &NotifyInterrupt);
             Notified = TRUE;
         }

@@ -43,6 +43,8 @@ class VioGpuAdapter;
 // follows, whether or not it was reported. The modes' signal has no blanking (BuildVideoSignalInfo), the scan line has:
 // without one, a caller waiting for the blank would wait forever.
 //
+// viogpu3d is a full driver: it reports DXGK_INTERRUPT_CRTC_VSYNC instead, with the address of the primary on display.
+//
 // A component: the timer lives from Start to Stop, and runs only between Open and Close. A listener of the display
 // controller: each commit tells it which targets have a path, and their lines.
 class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
@@ -60,6 +62,10 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     void SourceCommitted(UINT SourceId, UINT OldScanoutId, UINT NewScanoutId) override;
     void Control(BOOLEAN Enable);
     NTSTATUS GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine);
+#if defined(VIOGPU3D)
+    // The address, in its segment, of the primary a source displays from now on. At any IRQL.
+    void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address);
+#endif
 
   private:
     void Update(void);
@@ -88,4 +94,8 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     // source's frame buffer, 0 for none. Notify and GetScanLine, which may run during a commit, read the lines.
     UINT m_Source[MAX_CHILDREN];
     volatile LONG m_Lines[MAX_CHILDREN];
+#if defined(VIOGPU3D)
+    // Per source, the address SetSourceAddress gave, 0 before any.
+    volatile LONG64 m_Address[MAX_VIEWS];
+#endif
 };

@@ -63,6 +63,17 @@ class VioGpuAllocation
   public:
     VioGpuAllocation(_In_ CONST VIOGPU_SURFACE *pSurface) : m_Surface(*pSurface)
     {
+        m_Address.QuadPart = 0;
+    }
+
+    // Where Windows mapped it in the aperture segment, 0 while it is not.
+    PHYSICAL_ADDRESS GetAddress(void) const
+    {
+        return m_Address;
+    }
+    void SetAddress(PHYSICAL_ADDRESS Address)
+    {
+        m_Address = Address;
     }
 
     CONST VIOGPU_SURFACE *GetSurface(void) const
@@ -72,6 +83,7 @@ class VioGpuAllocation
 
   private:
     VIOGPU_SURFACE m_Surface;
+    PHYSICAL_ADDRESS m_Address;
 };
 
 // An allocation opened by a device.
