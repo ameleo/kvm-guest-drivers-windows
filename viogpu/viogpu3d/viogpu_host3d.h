@@ -31,6 +31,7 @@
 #include "helper.h"
 #include "viogpu.h"
 #include "viogpu_idr.h"
+#include "viogpu_queue.h"
 #include "viogpu_component.h"
 
 class VioGpuAdapter;
@@ -82,6 +83,16 @@ class VioGpuHost3D : public VioGpuComponent
     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
     // Ends the context a device has on the host, if it has one.
     void DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice);
+
+    // Gives the host commands of a program for a context of this epoch, on one of its rings, or on none when Ring is
+    // negative. Done runs once the host has finished them, at DISPATCH_LEVEL or below, and never when this fails.
+    NTSTATUS Submit(UINT ContextId,
+                    LONG Epoch,
+                    INT Ring,
+                    _In_reads_bytes_(Size) CONST VOID *pCommands,
+                    UINT Size,
+                    PVIOGPU_COMPLETE Done,
+                    _In_ VOID *pDoneContext);
 
     // The memory of the programs. Creates it in the context of a device, after CommandSize bytes of commands of the
     // program, if any, which the host runs in that context.

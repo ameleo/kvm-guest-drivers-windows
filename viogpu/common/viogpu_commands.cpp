@@ -239,31 +239,67 @@ NTSTATUS VioGpuCommands::CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN att
     return Send(m_pCtrl, vbuf);
 }
 
-// Gives a context commands in the words of its protocol, and waits until the host has taken them.
-NTSTATUS VioGpuCommands::Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size)
+// The command that gives a context size bytes of commands in the words of its protocol, with a copy of them.
+PGPU_CMD_SUBMIT VioGpuCommands::AllocSubmit(PGPU_VBUFFER *buf, UINT ctx_id, CONST VOID *commands, ULONG size)
 {
     PAGED_CODE();
 
-    PGPU_VBUFFER vbuf;
-    PGPU_CMD_SUBMIT cmd = (PGPU_CMD_SUBMIT)AllocCmd(&vbuf, sizeof(*cmd));
+    PGPU_CMD_SUBMIT cmd = (PGPU_CMD_SUBMIT)AllocCmd(buf, sizeof(*cmd));
     if (cmd == NULL)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return NULL;
     }
     RtlZeroMemory(cmd, sizeof(*cmd));
-    PVOID payload = m_pCtrl->AllocPayload(vbuf, size);
+    PVOID payload = m_pCtrl->AllocPayload(*buf, size);
     if (payload == NULL)
     {
-        m_pCtrl->ReleaseBuffer(vbuf);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        m_pCtrl->ReleaseBuffer(*buf);
+        return NULL;
     }
     RtlCopyMemory(payload, commands, size);
 
     cmd->hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
     cmd->hdr.ctx_id = ctx_id;
     cmd->size = size;
+    return cmd;
+}
 
+// Gives a context commands, and waits until the host has taken them.
+NTSTATUS VioGpuCommands::Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    if (AllocSubmit(&vbuf, ctx_id, commands, size) == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
+// Gives a context commands, on one of its rings, or on none when ring is negative, and does not wait: complete runs
+// once the host has finished them, as for VioGpuQueue::Send. It never runs when this fails.
+NTSTATUS VioGpuCommands::Submit3DFenced(UINT ctx_id,
+                                        INT ring,
+                                        _In_reads_bytes_(size) CONST VOID *commands,
+                                        ULONG size,
+                                        PVIOGPU_COMPLETE complete,
+                                        PVOID ctx)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_SUBMIT cmd = AllocSubmit(&vbuf, ctx_id, commands, size);
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (ring >= 0)
+    {
+        cmd->hdr.flags = VIRTIO_GPU_FLAG_RING_IDX;
+        cmd->hdr.ring_idx = (UCHAR)ring;
+    }
+    return m_pCtrl->Send(vbuf, VIOGPU_SEND_FENCE, complete, ctx, m_Deadline);
 }
 
 // Makes a resource of memory that the context has on the host, under a name of its protocol, blob_id.

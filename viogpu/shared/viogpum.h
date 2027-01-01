@@ -228,6 +228,40 @@ typedef struct _VIOGPU_RES_RELEASE_REQ
 #pragma pack()
 C_ASSERT(sizeof(VIOGPU_RES_RELEASE_REQ) == 12);
 
+// The private data with which a user-mode driver of viogpu3d submits work (D3DKMTSubmitCommand), on a context with
+// virtual addresses. The commands are in there, and the command buffer is not read. The layouts are also those of Max
+// and of utmapp/viogpu-wddm. Body holds one VIOGPU_COMMAND_HDR, then Size bytes of commands of the protocol of the
+// device's context, a multiple of 4. Anything else is refused, and the device is then lost for the program.
+//
+// Without private data a submission does nothing, and ends in its turn.
+#define VIOGPU_DMA_PRIV_MAGIC        0x56503244 // 'VP2D'
+#define VIOGPU_DMA_PRIV_SIZE_VIRTUAL 0x10000    // the most private data, all included
+#define VIOGPU_CMD_SUBMIT            0x1
+// The commands are for the ring RingIdx of the context, and end when that ring has done them.
+#define VIOGPU_EXECBUF_RING_IDX      0x04
+// Accepted without effect: a submission always ends when the host has finished it.
+#define VIOGPU_EXECBUF_ASYNC         0x10
+#define VIOGPU_MAX_RINGS             64
+#pragma pack(1)
+typedef struct _VIOGPU_COMMAND_HDR
+{
+    UINT Type; // VIOGPU_CMD_SUBMIT
+    UINT Size;
+    UINT Flags;
+    UINT RingIdx;
+} VIOGPU_COMMAND_HDR;
+
+typedef struct _VIOGPU_DMA_PRIVATE
+{
+    ULONGLONG Reserved;
+    ULONG Magic;
+    ULONG BodySize;
+    UCHAR Body[ANYSIZE_ARRAY];
+} VIOGPU_DMA_PRIVATE;
+#pragma pack()
+C_ASSERT(sizeof(VIOGPU_COMMAND_HDR) == 16);
+C_ASSERT(FIELD_OFFSET(VIOGPU_DMA_PRIVATE, Body) == 16);
+
 // The layout helpers and drivers of other builds share. Helpers built before VIOGPU_GET_SOURCE_RESOLUTION send an
 // 8-byte VIOGPU_ESCAPE: the data of the escapes they know fits in it.
 C_ASSERT(sizeof(VIOGPU_DISP_MODE) == 4);

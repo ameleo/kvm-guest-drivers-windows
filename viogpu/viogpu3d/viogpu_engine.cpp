@@ -33,6 +33,7 @@
 #include "baseobj.h"
 #include "viogpu_engine.h"
 #include "viogpu_allocation.h"
+#include "viogpum.h"
 
 #if !DBG
 #include "viogpu_engine.tmh"
@@ -52,6 +53,7 @@ void VioGpuEngine::Init(_In_ VioGpuAdapter *pAdapter)
     m_Resets = 0;
     KeInitializeEvent(&m_Work, SynchronizationEvent, FALSE);
     KeInitializeEvent(&m_Idle, NotificationEvent, TRUE);
+    KeInitializeEvent(&m_GiveUp, NotificationEvent, FALSE);
     m_Stopping = FALSE;
     m_LastCompletedFence = 0;
 }
@@ -91,9 +93,14 @@ void VioGpuEngine::ThreadRoutine(_In_ PVOID Context)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-void VioGpuEngine::Execute(_In_ CONST JOB *pJob)
+BOOLEAN VioGpuEngine::Execute(_In_ JOB *pJob)
 {
     PAGED_CODE();
+
+    if (pJob->pCommands != NULL)
+    {
+        return RunOnHost(pJob);
+    }
 
     for (UINT i = 0; i < pJob->RecordCount; i++)
     {
@@ -108,6 +115,55 @@ void VioGpuEngine::Execute(_In_ CONST JOB *pJob)
                 break;
         }
     }
+    return TRUE;
+}
+
+// However long the host takes: Windows decides when it is too long, and resets the engine. What the host refuses, or
+// does not get, as after a sleep, ends all the same: the other programs do not have to suffer a reset for it.
+BOOLEAN VioGpuEngine::RunOnHost(_In_ JOB *pJob)
+{
+    PAGED_CODE();
+
+    LARGE_INTEGER Frequency;
+    LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
+    InterlockedIncrement(&pJob->References);
+    NTSTATUS Status = m_pAdapter->GetHost3D()->Submit(pJob->ContextId,
+                                                      pJob->Epoch,
+                                                      pJob->Ring,
+                                                      pJob->pCommands,
+                                                      pJob->CommandSize,
+                                                      HostDone,
+                                                      pJob);
+    BOOLEAN Ended = TRUE;
+    if (!NT_SUCCESS(Status))
+    {
+        Release(pJob);
+    }
+    else
+    {
+        PVOID Events[] = {&pJob->Answered, &m_GiveUp};
+        // The first one set, in this order.
+        Ended = KeWaitForMultipleObjects(ARRAYSIZE(Events),
+                                         Events,
+                                         WaitAny,
+                                         Executive,
+                                         KernelMode,
+                                         FALSE,
+                                         NULL,
+                                         NULL) == STATUS_WAIT_0;
+        Status = Ended ? pJob->HostStatus : STATUS_IO_TIMEOUT;
+    }
+    LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
+    DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+             ("3D: %s fence %u, context %u, ring %d, %u bytes, status 0x%X, %I64d us\n",
+              __FUNCTION__,
+              pJob->Fence,
+              pJob->ContextId,
+              pJob->Ring,
+              pJob->CommandSize,
+              Status,
+              (End.QuadPart - Begin.QuadPart) * 1000000 / Frequency.QuadPart));
+    return Ended;
 }
 
 void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
@@ -164,6 +220,39 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
 #pragma code_seg(push)
 #pragma code_seg()
 
+VioGpuEngine::JOB *VioGpuEngine::NewJob(DXGK_INTERRUPT_TYPE Kind, UINT Fence, UINT NodeOrdinal, UINT EngineOrdinal)
+{
+    JOB *pJob = new (NonPagedPoolNx) JOB;
+    if (pJob != NULL)
+    {
+        RtlZeroMemory(pJob, sizeof(*pJob));
+        pJob->Kind = Kind;
+        pJob->Fence = Fence;
+        pJob->NodeOrdinal = NodeOrdinal;
+        pJob->EngineOrdinal = EngineOrdinal;
+        KeInitializeEvent(&pJob->Answered, NotificationEvent, FALSE);
+        pJob->References = 1;
+    }
+    return pJob;
+}
+
+void VioGpuEngine::Release(_In_ JOB *pJob)
+{
+    if (InterlockedDecrement(&pJob->References) == 0)
+    {
+        delete[] pJob->pCommands;
+        delete pJob;
+    }
+}
+
+void VioGpuEngine::HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status)
+{
+    JOB *pJob = reinterpret_cast<JOB *>(Context);
+    pJob->HostStatus = Status;
+    KeSetEvent(&pJob->Answered, IO_NO_INCREMENT, FALSE);
+    Release(pJob);
+}
+
 void VioGpuEngine::Hold(_In_ CONST JOB *pJob, BOOLEAN Held)
 {
     for (UINT i = 0; i < pJob->RecordCount; i++)
@@ -197,17 +286,12 @@ void VioGpuEngine::Submit(UINT Fence,
                           _Inout_updates_bytes_opt_(Size) VIOGPU_DMA_RECORD *pRecords,
                           UINT Size)
 {
-    JOB *pJob = new (NonPagedPoolNx) JOB;
+    JOB *pJob = NewJob(DXGK_INTERRUPT_DMA_COMPLETED, Fence, NodeOrdinal, EngineOrdinal);
     if (pJob == NULL)
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, Fence));
         return;
     }
-    pJob->Kind = DXGK_INTERRUPT_DMA_COMPLETED;
-    pJob->Fence = Fence;
-    pJob->NodeOrdinal = NodeOrdinal;
-    pJob->EngineOrdinal = EngineOrdinal;
-    pJob->RecordCount = 0;
     if (pRecords != NULL)
     {
         // Each record is used up: Windows uses the buffer again, maybe for something that writes none.
@@ -222,19 +306,84 @@ void VioGpuEngine::Submit(UINT Fence,
     Queue(pJob);
 }
 
+// The commands of a packet, NULL when it is malformed. A program wrote all of it.
+static CONST VIOGPU_COMMAND_HDR *GetCommand(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit)
+{
+    CONST UINT HeaderSize = FIELD_OFFSET(VIOGPU_DMA_PRIVATE, Body);
+    CONST VIOGPU_DMA_PRIVATE *pPacket = (CONST VIOGPU_DMA_PRIVATE *)pSubmit->pDmaBufferPrivateData;
+    UINT Size = min(pSubmit->DmaBufferUmdPrivateDataSize, pSubmit->DmaBufferPrivateDataSize);
+    if (pPacket == NULL || Size < HeaderSize + sizeof(VIOGPU_COMMAND_HDR) || pPacket->Magic != VIOGPU_DMA_PRIV_MAGIC ||
+        pPacket->BodySize < sizeof(VIOGPU_COMMAND_HDR) || pPacket->BodySize > Size - HeaderSize)
+    {
+        return NULL;
+    }
+    CONST VIOGPU_COMMAND_HDR *pCommand = (CONST VIOGPU_COMMAND_HDR *)pPacket->Body;
+    if (pCommand->Type != VIOGPU_CMD_SUBMIT || pCommand->Size == 0 || pCommand->Size % sizeof(ULONG) != 0 ||
+        pCommand->Size != pPacket->BodySize - sizeof(*pCommand) ||
+        (pCommand->Flags & ~(VIOGPU_EXECBUF_RING_IDX | VIOGPU_EXECBUF_ASYNC)) != 0 ||
+        ((pCommand->Flags & VIOGPU_EXECBUF_RING_IDX) && pCommand->RingIdx >= VIOGPU_MAX_RINGS))
+    {
+        return NULL;
+    }
+    return pCommand;
+}
+
+// Without memory for the commands the program loses its device, and not every program the card.
+NTSTATUS VioGpuEngine::SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice,
+                                     _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit)
+{
+    JOB *pJob = NewJob(DXGK_INTERRUPT_DMA_COMPLETED,
+                       pSubmit->SubmissionFenceId,
+                       pSubmit->NodeOrdinal,
+                       pSubmit->EngineOrdinal);
+    if (pJob == NULL)
+    {
+        // The fence counts as completed with the next one.
+        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, pSubmit->SubmissionFenceId));
+        return STATUS_INVALID_PARAMETER;
+    }
+    CONST VIOGPU_COMMAND_HDR *pCommand = GetCommand(pSubmit);
+    // The context stays as it is from its creation to the end of the device, which waits for its submissions.
+    pJob->ContextId = pDevice->ContextId;
+    pJob->Epoch = pDevice->Epoch;
+    if (pCommand != NULL && pJob->ContextId != 0)
+    {
+        pJob->pCommands = new (NonPagedPoolNx) UCHAR[pCommand->Size];
+    }
+    if (pJob->pCommands != NULL)
+    {
+        pJob->CommandSize = pCommand->Size;
+        pJob->Ring = (pCommand->Flags & VIOGPU_EXECBUF_RING_IDX) ? (INT)pCommand->RingIdx : -1;
+        RtlCopyMemory(pJob->pCommands, pCommand + 1, pCommand->Size);
+    }
+    else
+    {
+        pJob->Refused = TRUE;
+    }
+    BOOLEAN Refused = pJob->Refused;
+    DbgPrint(Refused ? TRACE_LEVEL_ERROR : TRACE_LEVEL_WARNING,
+             ("3D: %s fence %u, context %u, %u bytes: %s\n",
+              __FUNCTION__,
+              pJob->Fence,
+              pJob->ContextId,
+              pSubmit->DmaBufferUmdPrivateDataSize,
+              Refused ? "refused" : "taken"));
+    // Not to be touched after this.
+    Queue(pJob);
+    return Refused ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+}
+
 void VioGpuEngine::Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
 {
-    JOB *pJob = new (NonPagedPoolNx) JOB;
+    JOB *pJob = NewJob(DXGK_INTERRUPT_DMA_PREEMPTED,
+                       pPreemptCommand->PreemptionFenceId,
+                       pPreemptCommand->NodeOrdinal,
+                       pPreemptCommand->EngineOrdinal);
     if (pJob == NULL)
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, pPreemptCommand->PreemptionFenceId));
         return;
     }
-    pJob->Kind = DXGK_INTERRUPT_DMA_PREEMPTED;
-    pJob->Fence = pPreemptCommand->PreemptionFenceId;
-    pJob->NodeOrdinal = pPreemptCommand->NodeOrdinal;
-    pJob->EngineOrdinal = pPreemptCommand->EngineOrdinal;
-    pJob->RecordCount = 0;
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s fence %u\n", __FUNCTION__, pJob->Fence));
     Queue(pJob);
 }
@@ -264,18 +413,23 @@ void VioGpuEngine::Run(void)
                 break;
             }
 
-            Execute(pJob);
+            BOOLEAN Ended = Execute(pJob);
 
             // The surfaces first: Windows may take them back as soon as it knows.
             Hold(pJob, FALSE);
             KeAcquireSpinLock(&m_Lock, &OldIrql);
-            BOOLEAN Dropped = Resets != m_Resets;
+            BOOLEAN Dropped = !Ended || Resets != m_Resets;
             KeReleaseSpinLock(&m_Lock, OldIrql);
-            if (!Dropped)
+            if (!Dropped && pJob->Refused)
+            {
+                // Windows counts it as completed by itself.
+                m_LastCompletedFence = (LONG)pJob->Fence;
+            }
+            else if (!Dropped)
             {
                 Notify(pJob);
             }
-            delete pJob;
+            Release(pJob);
         }
         if (m_Stopping)
         {
@@ -303,12 +457,14 @@ void VioGpuEngine::Reset(void)
     {
         JOB *pJob = CONTAINING_RECORD(RemoveHeadList(&Dropped), JOB, Entry);
         Hold(pJob, FALSE);
-        delete pJob;
+        Release(pJob);
         Count++;
     }
-    // The thread finds the queue empty after the job it runs, or right away.
+    // The thread finds the queue empty after the job it runs, which no longer waits for the host, or right away.
+    KeSetEvent(&m_GiveUp, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
     KeWaitForSingleObject(&m_Idle, Executive, KernelMode, FALSE, NULL);
+    KeClearEvent(&m_GiveUp);
     DbgPrint(TRACE_LEVEL_ERROR,
              ("3D: %s %lu dropped, last fence %u\n", __FUNCTION__, Count, GetLastCompletedFence()));
 }

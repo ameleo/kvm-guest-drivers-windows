@@ -69,6 +69,12 @@ class VioGpuCommands
     NTSTATUS CtxDestroy(UINT ctx_id);
     NTSTATUS CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN attach);
     NTSTATUS Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size);
+    NTSTATUS Submit3DFenced(UINT ctx_id,
+                            INT ring,
+                            _In_reads_bytes_(size) CONST VOID *commands,
+                            ULONG size,
+                            PVIOGPU_COMPLETE complete,
+                            PVOID ctx);
     NTSTATUS ResourceCreateHostBlob(UINT ctx_id, UINT res_id, UINT flags, ULONGLONG blob_id, ULONGLONG size);
     NTSTATUS ResourceMapBlob(UINT res_id, ULONGLONG offset, _Out_ PULONG map_info);
     NTSTATUS ResourceUnmapBlob(UINT res_id);
@@ -115,6 +121,7 @@ class VioGpuCommands
     PVOID AllocCmdResp(PGPU_VBUFFER *buf, int cmd_sz, int resp_sz, u32 resp_type);
     PVOID AllocCursor(PGPU_VBUFFER *buf);
     BOOLEAN AddMemEntries(PGPU_VBUFFER buf, PSCATTER_GATHER_LIST sgl);
+    PGPU_CMD_SUBMIT AllocSubmit(PGPU_VBUFFER *buf, UINT ctx_id, CONST VOID *commands, ULONG size);
     // Every command goes to its ring through one of these, with the deadline the commands are bound to.
     NTSTATUS Send(_In_ VioGpuQueue *pQueue, PGPU_VBUFFER buf)
     {

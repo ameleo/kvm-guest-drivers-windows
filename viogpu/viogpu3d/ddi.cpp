@@ -571,7 +571,9 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
     RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
     pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
     pCreateContext->ContextInfo.DmaBufferSegmentSet = 1;
-    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = VIOGPU_DMA_RECORDS * sizeof(VIOGPU_DMA_RECORD);
+    // The commands of a program are in the private data.
+    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = IsSystem ? VIOGPU_DMA_RECORDS * sizeof(VIOGPU_DMA_RECORD)
+                                                                    : VIOGPU_DMA_PRIV_SIZE_VIRTUAL;
     pCreateContext->ContextInfo.AllocationListSize = DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
     pCreateContext->ContextInfo.PatchLocationListSize = DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
     return STATUS_SUCCESS;
@@ -893,7 +895,7 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
 #pragma code_seg(push)
 #pragma code_seg()
 
-// An error from any of the next three is a bugcheck.
+// An error from any of the next ones is a bugcheck, but STATUS_INVALID_PARAMETER from VioGpu3DSubmitCommandVirtual.
 
 static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PATCH *)
 {
@@ -933,6 +935,14 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+// The private data of a submission come from a program, not from Windows or from VioGpu3DPresent.
+static BOOLEAN IsFromProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+{
+    return !pSubmitCommand->Flags.Paging && !pSubmitCommand->Flags.Present && !pSubmitCommand->Flags.NullRendering &&
+           pSubmitCommand->hContext != NULL && pSubmitCommand->DmaBufferUmdPrivateDataSize != 0 &&
+           !reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pSubmitCommand->hContext)->IsSystem;
+}
+
 // The same for a context with virtual addresses, into the same queue.
 static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter,
                                                       _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
@@ -942,6 +952,12 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
         return STATUS_SUCCESS;
+    }
+    if (IsFromProgram(pSubmitCommand))
+    {
+        CONST VIOGPU3D_CONTEXT *pContext = reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pSubmitCommand->hContext);
+        return pAdapter->GetEngine()->SubmitProgram(reinterpret_cast<CONST VIOGPU3D_DEVICE *>(pContext->hDevice),
+                                                    pSubmitCommand);
     }
     VIOGPU_DMA_RECORD *pRecords = HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags)
                                       ? (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData

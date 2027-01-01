@@ -411,6 +411,23 @@ void VioGpuHost3D::DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice)
     ExReleaseFastMutex(&pDevice->Lock);
 }
 
+// A context of another epoch is gone, and its number may be that of a new one.
+NTSTATUS VioGpuHost3D::Submit(UINT ContextId,
+                              LONG Epoch,
+                              INT Ring,
+                              _In_reads_bytes_(Size) CONST VOID *pCommands,
+                              UINT Size,
+                              PVIOGPU_COMPLETE Done,
+                              _In_ VOID *pDoneContext)
+{
+    PAGED_CODE();
+    if (Epoch != m_Epoch)
+    {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return m_pAdapter->GetCommands()->Submit3DFenced(ContextId, Ring, pCommands, Size, Done, pDoneContext);
+}
+
 NTSTATUS VioGpuHost3D::CreateMemory(_Inout_ VIOGPU3D_DEVICE *pDevice,
                                     _Inout_ VIOGPU_MEMORY *pMemory,
                                     _In_reads_bytes_(CommandSize) CONST UCHAR *pCommands,

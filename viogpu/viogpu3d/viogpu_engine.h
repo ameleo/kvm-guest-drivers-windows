@@ -33,6 +33,7 @@
 
 class VioGpuAdapter;
 class VioGpuAllocation;
+struct VIOGPU3D_DEVICE;
 
 // What is in a DMA buffer: commands one after the other, each with this in front. Another kind of work, as the one of a
 // 3D protocol, is another type, which VioGpuEngine::Execute runs.
@@ -76,12 +77,13 @@ struct VIOGPU_DMA_RECORD
 };
 
 // The engine of the adapter: a thread that runs, one at a time and in order, the DMA buffers Windows submits, and tells
-// Windows when each has ended. It works on the memory of the guest only; the host is not involved yet.
+// Windows when each has ended. Those of Windows copy surfaces in the memory of the guest. Those of the programs carry
+// commands for the host, which runs them in the context of their device: the thread waits for each.
 //
 // A component of its adapter. The thread lives from Start to Stop, and ends with nothing left in the queue.
 //
 // After the VioGpuCommander of the viogpu3d of Max (max8rr8),
-// https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943.
+// https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943, and utmapp/viogpu-wddm.
 class VioGpuEngine : public VioGpuComponent
 {
   public:
@@ -95,12 +97,16 @@ class VioGpuEngine : public VioGpuComponent
                 UINT EngineOrdinal,
                 _Inout_updates_bytes_opt_(Size) VIOGPU_DMA_RECORD *pRecords,
                 UINT Size);
+    // The same for the private data of a program (VIOGPU_DMA_PRIVATE), which is checked and copied. When it is refused,
+    // with the one error DxgkDdiSubmitCommandVirtual may return, the fence still counts as completed in its turn.
+    NTSTATUS SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice, _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit);
     void Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand);
     UINT GetLastCompletedFence(void) const
     {
         return (UINT)m_LastCompletedFence;
     }
-    // Drops what is queued, and returns once the thread touches no surface. At PASSIVE_LEVEL.
+    // Drops what is queued, gives up on the host for what it runs, and returns once the thread touches no surface. At
+    // PASSIVE_LEVEL.
     void Reset(void);
 
   private:
@@ -115,6 +121,19 @@ class VioGpuEngine : public VioGpuComponent
         UINT EngineOrdinal;
         VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
+        // Of a program that was told of an error: nothing to run or to report.
+        BOOLEAN Refused;
+        // The commands of a program, NULL for none, and where they go (VioGpuHost3D::Submit).
+        UCHAR *pCommands;
+        UINT CommandSize;
+        UINT ContextId;
+        LONG Epoch;
+        INT Ring;
+        // The answer of the host. The job lasts until both the thread and the host are done with it: after a reset
+        // the host may answer late.
+        KEVENT Answered;
+        NTSTATUS HostStatus;
+        volatile LONG References;
     };
     struct NOTIFICATION
     {
@@ -122,10 +141,15 @@ class VioGpuEngine : public VioGpuComponent
         CONST JOB *pJob;
     };
 
+    static JOB *NewJob(DXGK_INTERRUPT_TYPE Kind, UINT Fence, UINT NodeOrdinal, UINT EngineOrdinal);
+    static void Release(_In_ JOB *pJob);
     void Queue(_In_ JOB *pJob);
     static KSTART_ROUTINE ThreadRoutine;
     void Run(void);
-    static void Execute(_In_ CONST JOB *pJob);
+    // FALSE when a reset came before the end.
+    BOOLEAN Execute(_In_ JOB *pJob);
+    BOOLEAN RunOnHost(_In_ JOB *pJob);
+    static void HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status);
     static void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
     // Marks the surfaces of a job as in use, or no longer.
     static void Hold(_In_ CONST JOB *pJob, BOOLEAN Held);
@@ -142,6 +166,8 @@ class VioGpuEngine : public VioGpuComponent
     KEVENT m_Work;
     // The queue is empty and the thread runs no job. Changed under m_Lock.
     KEVENT m_Idle;
+    // A reset is waiting for the thread.
+    KEVENT m_GiveUp;
     volatile BOOLEAN m_Stopping;
     volatile LONG m_LastCompletedFence;
 };
