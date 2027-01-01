@@ -63,6 +63,8 @@ void VioGpuEngine::Init(_In_ VioGpuAdapter *pAdapter)
     m_LastCompletedFence = 0;
     m_IsReset = FALSE;
     InitializeListHead(&m_TakenAway);
+    ExInitializeFastMutex(&m_PendingLock);
+    InitializeListHead(&m_Pending);
 }
 
 NTSTATUS VioGpuEngine::Start(void)
@@ -92,6 +94,7 @@ void VioGpuEngine::Stop(void)
     ZwWaitForSingleObject(m_hThread, FALSE, NULL);
     ZwClose(m_hThread);
     m_hThread = NULL;
+    DropPending();
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s last fence %u, %u jobs at a time at most\n",
               __FUNCTION__,
@@ -185,7 +188,47 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
                                               pCommand->PageCount);
             break;
     }
+    EndPending(pAllocation);
+}
+
+void VioGpuEngine::AddPending(_Inout_ VioGpuAllocation *pAllocation)
+{
+    PAGED_CODE();
+
+    pAllocation->AddRef();
+    ExAcquireFastMutex(&m_PendingLock);
+    if (pAllocation->m_Pending++ == 0)
+    {
+        InsertTailList(&m_Pending, &pAllocation->m_PendingEntry);
+    }
+    ExReleaseFastMutex(&m_PendingLock);
+}
+
+void VioGpuEngine::EndPending(_Inout_ VioGpuAllocation *pAllocation)
+{
+    PAGED_CODE();
+
+    ExAcquireFastMutex(&m_PendingLock);
+    if (--pAllocation->m_Pending == 0)
+    {
+        RemoveEntryList(&pAllocation->m_PendingEntry);
+    }
+    ExReleaseFastMutex(&m_PendingLock);
     pAllocation->Release();
+}
+
+// No command runs any more.
+void VioGpuEngine::DropPending(void)
+{
+    PAGED_CODE();
+
+    UINT Count = 0;
+    while (!IsListEmpty(&m_Pending))
+    {
+        EndPending(CONTAINING_RECORD(m_Pending.Flink, VioGpuAllocation, m_PendingEntry));
+        Count++;
+    }
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %u commands never submitted\n", __FUNCTION__, Count));
 }
 
 void VioGpuEngine::TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation)
@@ -197,7 +240,7 @@ void VioGpuEngine::TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation)
     Command.Header.Size = sizeof(Command);
     Command.pAllocation = pAllocation;
     Command.Place = -1;
-    pAllocation->AddRef();
+    AddPending(pAllocation);
     TAKEN_AWAY *pTaken = new (NonPagedPoolNx) TAKEN_AWAY;
     if (pTaken == NULL)
     {

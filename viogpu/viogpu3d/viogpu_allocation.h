@@ -110,6 +110,8 @@ class VioGpuAllocation
         m_pMdl = NULL;
         m_References = 1;
         m_IsDestroyed = FALSE;
+        InitializeListHead(&m_PendingEntry);
+        m_Pending = 0;
         m_IsSurface = TRUE;
         RtlZeroMemory(&m_Memory, sizeof(m_Memory));
         ExInitializeFastMutex(&m_Memory.Lock);
@@ -123,6 +125,8 @@ class VioGpuAllocation
         m_pMdl = NULL;
         m_References = 1;
         m_IsDestroyed = FALSE;
+        InitializeListHead(&m_PendingEntry);
+        m_Pending = 0;
         m_IsSurface = FALSE;
         RtlZeroMemory(&m_Surface, sizeof(m_Surface));
         ExInitializeFastMutex(&m_Memory.Lock);
@@ -193,6 +197,10 @@ class VioGpuAllocation
 
     // Its place in the list of VioGpuScreen, on its own while it has no pages.
     LIST_ENTRY m_Entry;
+    // For VioGpuEngine, under its lock: how many commands name it that have not run, and its place in the list of those
+    // that have some.
+    LIST_ENTRY m_PendingEntry;
+    UINT m_Pending;
 
   private:
     BOOLEAN m_IsSurface;

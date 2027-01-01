@@ -632,7 +632,8 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
 
 // Writes a command to a paging buffer, with a reference on the allocation, and room for the numbers of PageCount pages,
 // which the caller fills. NULL when there is no room.
-static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER *pArgs,
+static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_In_ VioGpuAdapter *pAdapter,
+                                               _Inout_ DXGKARG_BUILDPAGINGBUFFER *pArgs,
                                                UINT Type,
                                                _In_ VioGpuAllocation *pAllocation,
                                                LONGLONG Address,
@@ -662,7 +663,7 @@ static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER
                                                        pArgs->MapApertureSegment.MdlOffset,
                                                        pArgs->MapApertureSegment.NumberOfPages);
     }
-    pAllocation->AddRef();
+    pAdapter->GetEngine()->AddPending(pAllocation);
 
     VIOGPU_DMA_RECORD *pRecord = (VIOGPU_DMA_RECORD *)pArgs->pDmaBufferPrivateData;
     pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
@@ -725,7 +726,8 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             {
                 LONGLONG Address = APERTURE_SEGMENT_ADDRESS +
                                    (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_MAP, pAllocation, Address) != NULL;
+                IsWritten =
+                    AddMemoryCommand(pAdapter, pBuildPagingBuffer, VIOGPU_COMMAND_MAP, pAllocation, Address) != NULL;
             }
             break;
         case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
@@ -736,7 +738,8 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             }
             else if (pAllocation != NULL && pAllocation->IsSurface())
             {
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0) != NULL;
+                IsWritten =
+                    AddMemoryCommand(pAdapter, pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0) != NULL;
             }
             break;
         case DXGK_OPERATION_NOTIFY_RESIDENCY:
@@ -760,7 +763,8 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                     pAdapter->GetEngine()->TakeAway(VIOGPU_COMMAND_RESIDENCY, pAllocation);
                     break;
                 }
-                VIOGPU_MEMORY_COMMAND *pCommand = AddMemoryCommand(pBuildPagingBuffer,
+                VIOGPU_MEMORY_COMMAND *pCommand = AddMemoryCommand(pAdapter,
+                                                                   pBuildPagingBuffer,
                                                                    VIOGPU_COMMAND_RESIDENCY,
                                                                    pAllocation,
                                                                    IsThere ? SHARED_SEGMENT_ADDRESS + Place : 0,
@@ -803,7 +807,8 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             {
                 ULONGLONG Size = min(pTransfer->TransferSizeInBytes - Done, TRANSFER_MAX);
                 VIOGPU_MEMORY_COMMAND *pCommand =
-                    AddMemoryCommand(pBuildPagingBuffer,
+                    AddMemoryCommand(pAdapter,
+                                     pBuildPagingBuffer,
                                      VIOGPU_COMMAND_TRANSFER,
                                      pAllocation,
                                      (LONGLONG)(pTransfer->AllocationOffsetInBytes + Done),

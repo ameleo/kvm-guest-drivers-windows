@@ -72,7 +72,7 @@ struct VIOGPU_COPY_COMMAND
 };
 
 // Runs in its turn: what Windows submitted before has ended, and nothing after has started. It holds a reference on the
-// allocation, and owns the MDL (VioGpuAllocation::DescribePages).
+// allocation (VioGpuEngine::AddPending), and owns the MDL (VioGpuAllocation::DescribePages).
 struct VIOGPU_MEMORY_COMMAND
 {
     VIOGPU_COMMAND Header;
@@ -151,6 +151,9 @@ class VioGpuEngine : public VioGpuComponent
     {
         return m_IsReset;
     }
+    // A paging buffer names the allocation, which lasts until the command has run. Windows does not submit each buffer
+    // that it has made, as when the card stops, which the documentation does not say: Stop gives back what is left.
+    void AddPending(_Inout_ VioGpuAllocation *pAllocation);
     // The allocation has no place, or no pages, any more: Type is VIOGPU_COMMAND_RESIDENCY or VIOGPU_COMMAND_UNMAP.
     void TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation);
 
@@ -215,6 +218,8 @@ class VioGpuEngine : public VioGpuComponent
     void DropStarted(void);
     static void HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status);
     void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
+    void EndPending(_Inout_ VioGpuAllocation *pAllocation);
+    void DropPending(void);
     void RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dropped);
     void Notify(_In_ CONST JOB *pJob);
     static KSYNCHRONIZE_ROUTINE NotifyAtInterruptLevel;
@@ -238,5 +243,8 @@ class VioGpuEngine : public VioGpuComponent
     // thread.
     volatile BOOLEAN m_IsReset;
     LIST_ENTRY m_TakenAway;
+    // The allocations with commands that have not run (VioGpuAllocation::m_PendingEntry).
+    FAST_MUTEX m_PendingLock;
+    LIST_ENTRY m_Pending;
     volatile LONG m_LastCompletedFence;
 };
