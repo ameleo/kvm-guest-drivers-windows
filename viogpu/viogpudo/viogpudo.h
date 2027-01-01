@@ -77,7 +77,7 @@ class VioGpuDod;
 UINT ColorFormat(UINT format);
 
 // The most components an adapter has.
-#define VIOGPU_MAX_COMPONENTS 8
+#define VIOGPU_MAX_COMPONENTS 9
 
 class VioGpuAdapter : IVioGpuPCI
 {
@@ -98,9 +98,18 @@ class VioGpuAdapter : IVioGpuPCI
         return &m_Cursor;
     }
 #if defined(VIOGPU3D)
+    // The engine of the programs, the one that moves the memory, and the one with this number (VIOGPU_NODE_3D).
     VioGpuEngine *GetEngine(void)
     {
         return &m_Engine;
+    }
+    VioGpuEngine *GetPagingEngine(void)
+    {
+        return &m_PagingEngine;
+    }
+    VioGpuEngine *GetEngine(UINT Node)
+    {
+        return Node == VIOGPU_NODE_PAGING ? &m_PagingEngine : &m_Engine;
     }
     VioGpuHost3D *GetHost3D(void)
     {
@@ -266,6 +275,7 @@ class VioGpuAdapter : IVioGpuPCI
     VioGpuVSync m_VSync;
 #if defined(VIOGPU3D)
     VioGpuEngine m_Engine;
+    VioGpuEngine m_PagingEngine;
     VioGpuHost3D m_Host3D;
     VioGpuScreen m_Screen;
 #endif

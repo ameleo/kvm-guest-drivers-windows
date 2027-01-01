@@ -54,6 +54,8 @@ void VioGpuEngine::Init(_In_ VioGpuAdapter *pAdapter)
     KeInitializeSpinLock(&m_Lock);
     InitializeListHead(&m_Jobs);
     m_DropStarted = FALSE;
+    m_Queued = 0;
+    m_Over = 0;
     InitializeListHead(&m_Started);
     m_StartedCount = 0;
     m_StartedMost = 0;
@@ -95,9 +97,11 @@ void VioGpuEngine::Stop(void)
     ZwClose(m_hThread);
     m_hThread = NULL;
     DropPending();
+    CONST char *pName = m_pAdapter->GetPagingEngine() == this ? "of the memory" : "of the programs";
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s last fence %u, %u jobs at a time at most\n",
+             ("3D: %s %s, last fence %u, %u jobs at a time at most\n",
               __FUNCTION__,
+              pName,
               GetLastCompletedFence(),
               m_StartedMost));
 }
@@ -188,7 +192,7 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
                                               pCommand->PageCount);
             break;
     }
-    EndPending(pAllocation);
+    m_pAdapter->GetPagingEngine()->EndPending(pAllocation);
 }
 
 void VioGpuEngine::AddPending(_Inout_ VioGpuAllocation *pAllocation)
@@ -428,6 +432,7 @@ void VioGpuEngine::Queue(_In_ JOB *pJob)
 {
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
+    pJob->Number = InterlockedIncrement64(&m_Queued);
     InsertTailList(&m_Jobs, &pJob->Entry);
     KeClearEvent(&m_Idle);
     KeReleaseSpinLock(&m_Lock, OldIrql);
@@ -459,7 +464,12 @@ void VioGpuEngine::Submit(UINT Fence,
             pRecords[i].Magic = 0;
         }
     }
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s fence %u, %u commands\n", __FUNCTION__, Fence, pJob->RecordCount));
+    if (NodeOrdinal == VIOGPU_NODE_PAGING)
+    {
+        pJob->Barrier = InterlockedCompareExchange64(&m_pAdapter->GetEngine()->m_Queued, 0, 0);
+    }
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s node %u, fence %u, %u commands\n", __FUNCTION__, NodeOrdinal, Fence, pJob->RecordCount));
     Queue(pJob);
 }
 
@@ -546,6 +556,29 @@ void VioGpuEngine::Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
     Queue(pJob);
 }
 
+BOOLEAN VioGpuEngine::HasToWait(_In_ CONST JOB *pJob) const
+{
+    if (!pJob->Waits || pJob->Dropped)
+    {
+        return FALSE;
+    }
+    // It may copy what an earlier one makes, or take away what it uses.
+    CONST VioGpuEngine *pPrograms = m_pAdapter->GetEngine();
+    return !IsListEmpty(&m_Started) ||
+           (pPrograms != this && InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) <
+                                     pJob->Barrier);
+}
+
+void VioGpuEngine::SetOver(_In_ CONST JOB *pJob)
+{
+    InterlockedExchange64(&m_Over, pJob->Number);
+    VioGpuEngine *pPaging = m_pAdapter->GetPagingEngine();
+    if (pPaging != this)
+    {
+        KeSetEvent(&pPaging->m_Work, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 VioGpuEngine::JOB *VioGpuEngine::Take(void)
 {
     JOB *pJob = NULL;
@@ -554,9 +587,8 @@ VioGpuEngine::JOB *VioGpuEngine::Take(void)
     if (!IsListEmpty(&m_Jobs))
     {
         pJob = CONTAINING_RECORD(m_Jobs.Flink, JOB, Entry);
-        if (pJob->Waits && !IsListEmpty(&m_Started))
+        if (HasToWait(pJob))
         {
-            // It may copy what an earlier one makes, or take away what it uses.
             pJob = NULL;
         }
         else
@@ -613,6 +645,7 @@ BOOLEAN VioGpuEngine::Retire(void)
         {
             Notify(pJob);
         }
+        SetOver(pJob);
         Release(pJob);
     }
     return Any;
@@ -639,6 +672,7 @@ void VioGpuEngine::DropStarted(void)
                   pJob->ContextId,
                   pJob->Ring,
                   pJob->Ended));
+        SetOver(pJob);
         Release(pJob);
     }
     m_StartedCount = 0;
@@ -654,6 +688,7 @@ void VioGpuEngine::Run(void)
         if (pJob != NULL && pJob->Dropped)
         {
             Execute(pJob);
+            SetOver(pJob);
             Release(pJob);
         }
         else if (pJob != NULL)
@@ -669,7 +704,8 @@ void VioGpuEngine::Run(void)
             {
                 return;
             }
-            // Set by each job queued, each answer of the host, a reset and the stop, after what they change.
+            // Set by each job queued, each answer of the host, each job of the programs that is over, a reset and the
+            // stop, after what they change.
             KeWaitForSingleObject(&m_Work, Executive, KernelMode, FALSE, NULL);
         }
     }
@@ -718,7 +754,12 @@ void VioGpuEngine::Notify(_In_ CONST JOB *pJob)
                                                                  m_pAdapter->GetNotifyMessage(),
                                                                  &Ret);
     DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_FATAL,
-             ("3D: %s fence %u, interrupt type %d, status 0x%X\n", __FUNCTION__, pJob->Fence, pJob->Kind, Status));
+             ("3D: %s node %u, fence %u, interrupt type %d, status 0x%X\n",
+              __FUNCTION__,
+              pJob->NodeOrdinal,
+              pJob->Fence,
+              pJob->Kind,
+              Status));
 }
 
 BOOLEAN VioGpuEngine::NotifyAtInterruptLevel(_In_opt_ PVOID Context)

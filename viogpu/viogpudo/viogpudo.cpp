@@ -2686,10 +2686,19 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
     // of them closes.
 #if defined(VIOGPU3D)
     m_Engine.Init(this);
+    m_PagingEngine.Init(this);
     m_Host3D.Init(this);
     m_Screen.Init(this);
-    VioGpuComponent *Components[] =
-        {&m_Engine, &m_Host3D, &m_Controller, &m_Screen, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
+    // The engine that moves the memory stops after the other, for which it may wait.
+    VioGpuComponent *Components[] = {&m_PagingEngine,
+                                     &m_Engine,
+                                     &m_Host3D,
+                                     &m_Controller,
+                                     &m_Screen,
+                                     &m_Cursor,
+                                     &m_VSync,
+                                     &m_HelperChannel,
+                                     &m_HostDisplays};
 #else
     VioGpuComponent *Components[] = {&m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
 #endif
@@ -2945,7 +2954,8 @@ BOOLEAN VioGpuAdapter::FallAsleep(void)
     {
         return FALSE;
     }
-    if (!m_Engine.WaitIdle(KeQueryInterruptTime() + VIOGPU_SLEEP_JOBS_MS * 10000ULL))
+    ULONGLONG JobsDeadline = KeQueryInterruptTime() + VIOGPU_SLEEP_JOBS_MS * 10000ULL;
+    if (!m_Engine.WaitIdle(JobsDeadline) || !m_PagingEngine.WaitIdle(JobsDeadline))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("%s the host still has jobs: the device is closed\n", __FUNCTION__));
         return FALSE;

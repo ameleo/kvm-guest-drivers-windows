@@ -357,11 +357,11 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                // One GPU, whose only engine does the paging too. The handle is the one Windows gave the adapter.
+                // One GPU, with an engine for the paging. The handle is the one Windows gave the adapter.
                 DXGK_PHYSICALADAPTERCAPS *pCaps = (DXGK_PHYSICALADAPTERCAPS *)pOutput;
                 RtlZeroMemory(pCaps, Size);
-                pCaps->NumExecutionNodes = 1;
-                pCaps->PagingNodeIndex = 0;
+                pCaps->NumExecutionNodes = VIOGPU_NODES;
+                pCaps->PagingNodeIndex = VIOGPU_NODE_PAGING;
                 pCaps->DxgkPhysicalAdapterHandle =
                     reinterpret_cast<VioGpuDod *>(hAdapter)->GetDxgkInterface()->DeviceHandle;
                 pCaps->Flags.GpuMmuSupported = 1;
@@ -376,7 +376,10 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 }
                 DXGKARG_HISTORYBUFFERPRECISION *pPrecision = (DXGKARG_HISTORYBUFFERPRECISION *)pOutput;
                 RtlZeroMemory(pPrecision, Size);
-                pPrecision->PrecisionBits = 64;
+                for (UINT i = 0; i < min(Size / (UINT)sizeof(*pPrecision), (UINT)VIOGPU_NODES); i++)
+                {
+                    pPrecision[i].PrecisionBits = 64;
+                }
                 return STATUS_SUCCESS;
             }
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
@@ -428,8 +431,8 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
         // Required from WDDM 1.3.
         pDriverCaps->FlipCaps.FlipIndependent = 1;
-        // One engine, and contexts (DxgkDdiCreateContext).
-        pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+        // The engines, and contexts (DxgkDdiCreateContext).
+        pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODES;
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
         // The preemption of Windows 8, which a full driver has to support. It is answered when what was submitted
         // before has ended, so no granularity is claimed. It requires the flips to be made by address, at interrupt
@@ -555,13 +558,14 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node 0x%X\n", __FUNCTION__, NodeOrdinalAndAdapterIndex));
 
-    if (DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinalAndAdapterIndex) != 0)
+    UINT Node = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinalAndAdapterIndex);
+    if (Node >= VIOGPU_NODES)
     {
         return STATUS_INVALID_PARAMETER;
     }
     // The name stays empty: it is for an engine of another type.
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+    pGetNodeMetadata->EngineType = Node == VIOGPU_NODE_PAGING ? DXGK_ENGINE_TYPE_COPY : DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     return STATUS_SUCCESS;
 }
@@ -583,6 +587,12 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
     if (!IsSystem && !pCreateContext->Flags.VirtualAddressing)
     {
         // No program needs physical addresses.
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pCreateContext->NodeOrdinal >= VIOGPU_NODES ||
+        (!IsSystem && pCreateContext->NodeOrdinal == VIOGPU_NODE_PAGING))
+    {
+        // The engine that moves the memory gives nothing to the host.
         return STATUS_INVALID_PARAMETER;
     }
     VIOGPU3D_CONTEXT *pContext = new (NonPagedPoolNx) VIOGPU3D_CONTEXT;
@@ -663,7 +673,7 @@ static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_In_ VioGpuAdapter *pAdapter,
                                                        pArgs->MapApertureSegment.MdlOffset,
                                                        pArgs->MapApertureSegment.NumberOfPages);
     }
-    pAdapter->GetEngine()->AddPending(pAllocation);
+    pAdapter->GetPagingEngine()->AddPending(pAllocation);
 
     VIOGPU_DMA_RECORD *pRecord = (VIOGPU_DMA_RECORD *)pArgs->pDmaBufferPrivateData;
     pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
@@ -732,9 +742,9 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             break;
         case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation);
-            if (pAllocation != NULL && pAllocation->IsSurface() && pAdapter->GetEngine()->IsReset())
+            if (pAllocation != NULL && pAllocation->IsSurface() && pAdapter->GetPagingEngine()->IsReset())
             {
-                pAdapter->GetEngine()->TakeAway(VIOGPU_COMMAND_UNMAP, pAllocation);
+                pAdapter->GetPagingEngine()->TakeAway(VIOGPU_COMMAND_UNMAP, pAllocation);
             }
             else if (pAllocation != NULL && pAllocation->IsSurface())
             {
@@ -758,9 +768,9 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                 // From the start of the segment, which the documentation does not say. The address is for the screen.
                 BOOLEAN IsThere = pNotify->Resident && pNotify->PhysicalAddress.SegmentId == SHARED_SEGMENT;
                 LONGLONG Place = IsThere ? (LONGLONG)pNotify->PhysicalAddress.SegmentOffset : -1;
-                if (!IsThere && pAdapter->GetEngine()->IsReset())
+                if (!IsThere && pAdapter->GetPagingEngine()->IsReset())
                 {
-                    pAdapter->GetEngine()->TakeAway(VIOGPU_COMMAND_RESIDENCY, pAllocation);
+                    pAdapter->GetPagingEngine()->TakeAway(VIOGPU_COMMAND_RESIDENCY, pAllocation);
                     break;
                 }
                 VIOGPU_MEMORY_COMMAND *pCommand = AddMemoryCommand(pAdapter,
@@ -1095,8 +1105,12 @@ static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE hAdapter,
 {
     PAGED_CODE();
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    pCurrentFence->CurrentFence = pAdapter != NULL ? pAdapter->GetEngine()->GetLastCompletedFence() : 0;
-    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %u\n", __FUNCTION__, pCurrentFence->CurrentFence));
+    pCurrentFence->CurrentFence = 0;
+    if (pAdapter != NULL)
+    {
+        pCurrentFence->CurrentFence = pAdapter->GetEngine(pCurrentFence->NodeOrdinal)->GetLastCompletedFence();
+    }
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u, %u\n", __FUNCTION__, pCurrentFence->NodeOrdinal, pCurrentFence->CurrentFence));
     return STATUS_SUCCESS;
 }
 
@@ -1107,7 +1121,9 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter != NULL)
     {
+        // The programs first: the other may wait for what they do.
         pAdapter->GetEngine()->Reset();
+        pAdapter->GetPagingEngine()->Reset();
     }
     return STATUS_SUCCESS;
 }
@@ -1119,6 +1135,7 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE hAdapter)
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter != NULL)
     {
+        pAdapter->GetPagingEngine()->Restart();
         pAdapter->GetEngine()->Restart();
     }
     return STATUS_SUCCESS;
@@ -1162,11 +1179,12 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter,
         pRecords = (VIOGPU_DMA_RECORD *)((UCHAR *)pSubmitCommand->pDmaBufferPrivateData + Begin);
     }
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s flags 0x%X\n", __FUNCTION__, pSubmitCommand->Flags.Value));
-    pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
-                                  pSubmitCommand->NodeOrdinal,
-                                  pSubmitCommand->EngineOrdinal,
-                                  pRecords,
-                                  pRecords != NULL ? End - Begin : 0);
+    pAdapter->GetEngine(pSubmitCommand->NodeOrdinal)
+        ->Submit(pSubmitCommand->SubmissionFenceId,
+                 pSubmitCommand->NodeOrdinal,
+                 pSubmitCommand->EngineOrdinal,
+                 pRecords,
+                 pRecords != NULL ? End - Begin : 0);
     return STATUS_SUCCESS;
 }
 
@@ -1187,7 +1205,7 @@ static BOOLEAN IsPresentOfProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubm
            pSubmitCommand->DmaBufferUmdPrivateDataSize <= pSubmitCommand->DmaBufferPrivateDataSize;
 }
 
-// The same for a context with virtual addresses, into the same queue.
+// The same for a context with virtual addresses, into the same queues.
 static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter,
                                                       _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
@@ -1217,11 +1235,12 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter
     }
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s flags 0x%X, %u bytes of records\n", __FUNCTION__, pSubmitCommand->Flags.Value, RecordsSize));
-    pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
-                                  pSubmitCommand->NodeOrdinal,
-                                  pSubmitCommand->EngineOrdinal,
-                                  pRecords,
-                                  RecordsSize);
+    pAdapter->GetEngine(pSubmitCommand->NodeOrdinal)
+        ->Submit(pSubmitCommand->SubmissionFenceId,
+                 pSubmitCommand->NodeOrdinal,
+                 pSubmitCommand->EngineOrdinal,
+                 pRecords,
+                 RecordsSize);
     return STATUS_SUCCESS;
 }
 
@@ -1234,7 +1253,7 @@ static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE hAdapter,
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
         return STATUS_SUCCESS;
     }
-    pAdapter->GetEngine()->Preempt(pPreemptCommand);
+    pAdapter->GetEngine(pPreemptCommand->NodeOrdinal)->Preempt(pPreemptCommand);
     return STATUS_SUCCESS;
 }
 

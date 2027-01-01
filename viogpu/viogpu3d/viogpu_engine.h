@@ -38,6 +38,12 @@ class VioGpuAdapter;
 class VioGpuAllocation;
 struct VIOGPU3D_DEVICE;
 
+// The engines that Windows knows, by number (DXGK_DRIVERCAPS::GpuEngineTopology): the one of the programs, and the one
+// that moves the memory (DXGK_PHYSICALADAPTERCAPS::PagingNodeIndex).
+#define VIOGPU_NODE_3D     0
+#define VIOGPU_NODE_PAGING 1
+#define VIOGPU_NODES       2
+
 // What is in a DMA buffer: commands one after the other, each with this in front. Another kind of work, as the one of a
 // 3D protocol, is another type, which VioGpuEngine::Execute runs.
 enum VIOGPU_COMMAND_TYPE
@@ -103,11 +109,15 @@ struct VIOGPU_DMA_RECORD
     BOOLEAN NeedsNoWait;
 };
 
-// The engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each
+// An engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each
 // has ended, in the same order. Those of the programs carry commands for the host, which runs them in the context of
 // their device: the thread gives them to the host as they come, and several may run at a time. Those of Windows copy
 // surfaces in the memory of the guest, and its paging buffers move memory: the thread does it itself, once all that
 // came before has ended, but for what nobody uses yet (VIOGPU_DMA_RECORD::NeedsNoWait).
+//
+// There are two, so that the programs go on while memory moves. Windows keeps a program from running before its memory
+// is there ("Residency overview"). That it waits for the programs to be done with memory before it takes it away is not
+// documented: the engine that moves the memory waits for all that the other was given before (JOB::Barrier).
 //
 // The order of the ends is not documented. Each is told as the latest one (DXGKARGCB_NOTIFY_INTERRUPT_DATA), so none is
 // told before an earlier one.
@@ -153,6 +163,7 @@ class VioGpuEngine : public VioGpuComponent
     }
     // A paging buffer names the allocation, which lasts until the command has run. Windows does not submit each buffer
     // that it has made, as when the card stops, which the documentation does not say: Stop gives back what is left.
+    // These three are for the engine that moves the memory (VioGpuAdapter::GetPagingEngine).
     void AddPending(_Inout_ VioGpuAllocation *pAllocation);
     // The allocation has no place, or no pages, any more: Type is VIOGPU_COMMAND_RESIDENCY or VIOGPU_COMMAND_UNMAP.
     void TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation);
@@ -171,8 +182,12 @@ class VioGpuEngine : public VioGpuComponent
         UINT EngineOrdinal;
         VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
-        // One of them needs what came before to have ended.
+        // One of them needs what came before to have ended, on the engine of the programs too, up to the job with this
+        // number.
         BOOLEAN Waits;
+        LONG64 Barrier;
+        // Each job of an engine has the next number.
+        LONG64 Number;
         // Reset came: nothing to report, and only what a paging buffer said of places to do.
         BOOLEAN Dropped;
         // Of a program that was told of an error: nothing to run or to report.
@@ -207,8 +222,11 @@ class VioGpuEngine : public VioGpuComponent
     void Queue(_In_ JOB *pJob);
     static KSTART_ROUTINE ThreadRoutine;
     void Run(void);
-    // Takes the next job, unless it is a copy that has to wait. NULL when there is none to start.
+    // Takes the next job, unless it has to wait. NULL when there is none to start.
     JOB *Take(void);
+    BOOLEAN HasToWait(_In_ CONST JOB *pJob) const;
+    // The job is over: tells the engine that moves the memory, which may wait for it.
+    void SetOver(_In_ CONST JOB *pJob);
     // Starts a job. It has ended already on return, unless the host runs it.
     void Execute(_In_ JOB *pJob);
     void StartOnHost(_In_ JOB *pJob);
@@ -230,6 +248,9 @@ class VioGpuEngine : public VioGpuComponent
     // Under m_Lock: the jobs not started, and whether Reset wants those that are to be dropped.
     LIST_ENTRY m_Jobs;
     BOOLEAN m_DropStarted;
+    // The number of the last job queued, and of the last one that is over. They end in order.
+    volatile LONG64 m_Queued;
+    volatile LONG64 m_Over;
     // The jobs started and not told to Windows yet, in order. Only the thread uses them.
     LIST_ENTRY m_Started;
     UINT m_StartedCount;
