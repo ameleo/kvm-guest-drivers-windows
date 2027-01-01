@@ -84,6 +84,11 @@ class VioGpuHost3D : public VioGpuComponent
     {
         return m_KeepsStateInD3;
     }
+    // What was made on the host at this epoch is still there.
+    BOOLEAN IsThere(LONG Epoch) const
+    {
+        return Epoch == m_Epoch;
+    }
     // The next Close, and the Open after it, leave everything as it is: the device is not reset between them.
     void Keep(void)
     {

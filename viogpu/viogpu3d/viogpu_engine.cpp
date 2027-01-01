@@ -313,7 +313,8 @@ static CONST VIOGPU_COMMAND_HDR *GetCommand(_In_ CONST DXGKARG_SUBMITCOMMANDVIRT
     return pCommand;
 }
 
-// Without memory for the commands the program loses its device, and not every program the card.
+// Without memory for the commands the program loses its device, and not every program the card. Nor is there anything
+// to do for a program whose context went with a reset of the device: refused, it knows that it has to start over.
 NTSTATUS VioGpuEngine::SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice,
                                      _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit)
 {
@@ -331,7 +332,7 @@ NTSTATUS VioGpuEngine::SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice,
     // The context stays as it is from its creation to the end of the device, which waits for its submissions.
     pJob->ContextId = pDevice->ContextId;
     pJob->Epoch = pDevice->Epoch;
-    if (pCommand != NULL && pJob->ContextId != 0)
+    if (pCommand != NULL && pJob->ContextId != 0 && m_pAdapter->GetHost3D()->IsThere(pJob->Epoch))
     {
         pJob->pCommands = new (NonPagedPoolNx) UCHAR[pCommand->Size];
     }
