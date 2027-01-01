@@ -213,6 +213,14 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         // One engine, and contexts (DxgkDdiCreateContext).
         pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
+        // The preemption of Windows 8, which a full driver has to support. It is answered when what was submitted
+        // before has ended, so no granularity is claimed. It requires the flips to be made by address, at interrupt
+        // level (DxgkDdiSetVidPnSourceAddress).
+        pDriverCaps->SchedulingCaps.PreemptionAware = 1;
+        pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
+        pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
+        pDriverCaps->FlipCaps.FlipOnVSyncMmIo = 1;
+        pDriverCaps->MaxQueuedFlipOnVSync = 1;
         // The processor writes to a shared primary, and an aperture segment is not CPU visible: Windows refuses the
         // primary unless it is backed by a section (the remarks of DXGK_SEGMENTFLAGS).
         pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = 1;
@@ -415,6 +423,16 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRES
 {
     PAGED_CODE();
 
+    // A flip by address comes without a DMA buffer: there is only the source to check.
+    // DxgkDdiSetVidPnSourceAddress makes it.
+    if (pPresent->Flags.Flip && pPresent->pDmaBuffer == NULL)
+    {
+        VioGpuAllocation *pFlipped = GetPresentAllocation(pPresent, DXGK_PRESENT_SOURCE_INDEX);
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s flip to %p, flags 0x%X\n", __FUNCTION__, pFlipped, pPresent->Flags.Value));
+        return pFlipped != NULL ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+    }
+
     CONST RECT *pSrc = &pPresent->SrcRect;
     CONST RECT *pDst = &pPresent->DstRect;
     DXGK_PRESENTFLAGS Blt = {};
@@ -591,6 +609,7 @@ static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+// At interrupt level, with FlipOnVSyncMmIo. The next VSync reports the new address.
 static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
                                                        _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
 {
