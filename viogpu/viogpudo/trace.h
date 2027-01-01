@@ -63,12 +63,12 @@
 
 #define WPP_FLAG_LEVEL_ENABLED(flag, level)                            \
     (WPP_LEVEL_ENABLED(flag) &&                                        \
-     WPP_CONTROL(WPP_BIT_ ## flag).Level >= level)
+     WPP_CONTROL(WPP_BIT_ ## flag).Level >= (level))
 
 #define WPP_LEVEL_FLAGS_LOGGER(lvl,flags)      WPP_LEVEL_LOGGER(flags)
 
 #define WPP_LEVEL_FLAGS_ENABLED(lvl, flags)                            \
-    (WPP_LEVEL_ENABLED(flags) && WPP_CONTROL(WPP_BIT_ ## flags).Level >= lvl)
+    (WPP_LEVEL_ENABLED(flags) && WPP_CONTROL(WPP_BIT_ ## flags).Level >= (lvl))
 
 #define VioGpuDbgBreak() {}
 

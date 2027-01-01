@@ -89,16 +89,13 @@ static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 #define SHARED_SEGMENT           2
 #define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
 
-// The warnings are in the traces a test package has on.
-#define TRACE_CALL() DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__))
-
 #pragma code_seg(push)
 #pragma code_seg("INIT")
 
 extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
 {
     PAGED_CODE();
-    WPP_INIT_TRACING(pDriverObject, pRegistryPath);
+    VioGpuDodStartTraces(pDriverObject, pRegistryPath);
 
     DbgPrint(TRACE_LEVEL_FATAL, ("---> viogpu3d build on %s %s\n", __DATE__, __TIME__));
 
@@ -477,7 +474,7 @@ static NTSTATUS APIENTRY VioGpu3DEscape(_In_ CONST HANDLE hAdapter, _In_ CONST D
 static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *pCreateDevice)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
 
     VIOGPU3D_DEVICE *pDevice = new (NonPagedPoolNx) VIOGPU3D_DEVICE;
     if (pDevice == NULL)
@@ -496,7 +493,7 @@ static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout
 static NTSTATUS APIENTRY VioGpu3DDestroyDevice(_In_ CONST HANDLE hDevice)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
 
     VIOGPU3D_DEVICE *pDevice = reinterpret_cast<VIOGPU3D_DEVICE *>(hDevice);
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pDevice->hAdapter)->GetAdapter();
@@ -538,7 +535,7 @@ static SIZE_T APIENTRY VioGpu3DGetRootPageTableSize(_In_ CONST HANDLE,
                                                     _Inout_ DXGKARG_GETROOTPAGETABLESIZE *pGetRootPageTableSize)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     SIZE_T Size = ROUND_TO_PAGES(max((SIZE_T)pGetRootPageTableSize->NumberOfPte, 1) * GPU_PAGE_TABLE_ENTRY);
     pGetRootPageTableSize->NumberOfPte = (UINT)(Size / GPU_PAGE_TABLE_ENTRY);
     return Size;
@@ -548,7 +545,7 @@ static SIZE_T APIENTRY VioGpu3DGetRootPageTableSize(_In_ CONST HANDLE,
 static VOID APIENTRY VioGpu3DSetRootPageTable(_In_ CONST HANDLE, _In_ CONST DXGKARG_SETROOTPAGETABLE *)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
 }
 
 static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
@@ -573,7 +570,7 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
 static VOID APIENTRY VioGpu3DSetStablePowerState(_In_ CONST HANDLE, _In_ CONST DXGKARG_SETSTABLEPOWERSTATE *)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
 }
 
 static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
@@ -614,7 +611,7 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
 static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     delete reinterpret_cast<VIOGPU3D_CONTEXT *>(hContext);
     return STATUS_SUCCESS;
 }
@@ -622,14 +619,14 @@ static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
 static NTSTATUS APIENTRY VioGpu3DAcquireSwizzlingRange(_In_ CONST HANDLE, _Inout_ DXGKARG_ACQUIRESWIZZLINGRANGE *)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     return STATUS_GRAPHICS_UNSWIZZLING_APERTURE_UNSUPPORTED;
 }
 
 static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     return STATUS_SUCCESS;
 }
 
@@ -898,7 +895,7 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
 static NTSTATUS APIENTRY VioGpu3DRender(_In_ CONST HANDLE, _Inout_ DXGKARG_RENDER *)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     return STATUS_INVALID_PARAMETER;
 }
 
@@ -1077,7 +1074,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE hAdapter,
 static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     if (pAdapter != NULL)
     {
@@ -1089,7 +1086,7 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
 static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
 {
     PAGED_CODE();
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     return STATUS_SUCCESS;
 }
 
@@ -1103,7 +1100,7 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
 
 static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PATCH *)
 {
-    TRACE_CALL();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
     return STATUS_SUCCESS;
 }
 

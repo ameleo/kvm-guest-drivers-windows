@@ -112,12 +112,19 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 }
 #endif
 
+// For viogpu3d too: WPP puts its functions in each file that starts the traces, and one may have them.
+VOID VioGpuDodStartTraces(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
+{
+    PAGED_CODE();
+    WPP_INIT_TRACING(pDriverObject, pRegistryPath);
+}
+
 // viogpu3d, which is built from these files too, has its own.
 #if !defined(VIOGPU3D)
 extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
 {
     PAGED_CODE();
-    WPP_INIT_TRACING(pDriverObject, pRegistryPath);
+    VioGpuDodStartTraces(pDriverObject, pRegistryPath);
 
     //    VioGpuDbgBreak();
     DbgPrint(TRACE_LEVEL_FATAL, ("---> KMDOD build on on %s %s\n", __DATE__, __TIME__));

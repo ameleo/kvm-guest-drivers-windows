@@ -32,6 +32,7 @@
 
 extern "C" DRIVER_INITIALIZE DriverEntry;
 
+VOID VioGpuDodStartTraces(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath);
 VOID VioGpuDodUnload(VOID);
 
 NTSTATUS
