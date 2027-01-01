@@ -720,6 +720,20 @@ void DebugPrintFuncSerial(const char *format, ...)
         buf[0] = 'O';
         buf[1] = '\n';
     }
+    // One line at a time: a trace comes from any processor, at any IRQL. The wait is bounded, as a bugcheck may have
+    // stopped the processor that holds the port.
+    static volatile LONG SerialLock = 0;
+    KIRQL OldIrql;
+    KeRaiseIrql(HIGH_LEVEL, &OldIrql);
+    BOOLEAN Locked = FALSE;
+    for (ULONG Wait = 0; !Locked && Wait < RHEL_DEBUG_TX_WAIT; Wait++)
+    {
+        Locked = InterlockedCompareExchange(&SerialLock, 1, 0) == 0;
+        if (!Locked)
+        {
+            KeStallExecutionProcessor(1);
+        }
+    }
     for (size_t i = 0; i < len; i++)
     {
         if (buf[i] == '\n')
@@ -728,6 +742,11 @@ void DebugPrintFuncSerial(const char *format, ...)
         }
         SerialPutChar((UCHAR)buf[i]);
     }
+    if (Locked)
+    {
+        InterlockedExchange(&SerialLock, 0);
+    }
+    KeLowerIrql(OldIrql);
     va_end(list);
 }
 #endif
