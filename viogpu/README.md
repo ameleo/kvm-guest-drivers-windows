@@ -15,7 +15,7 @@ several monitors, any size the client asks for, and pictures shown without a cop
 This branch, `viogpu-2d`, has three layers:
 
 1. virtio-win's `master`.
-2. Michael Malyshev's series ([@rucoder](https://github.com/rucoder)), under review upstream in
+2. Mikhail Malyshev's series ([@rucoder](https://github.com/rucoder)), under review upstream in
    [#1735](https://github.com/virtio-win/kvm-guest-drivers-windows/pull/1735). It restructures the driver and
    brings the monitors, their hot-plug, the EDID, the hardware cursor and the VSync. Most of what makes this
    driver work is his. The branch `viogpu-rucoder` holds his series alone.
