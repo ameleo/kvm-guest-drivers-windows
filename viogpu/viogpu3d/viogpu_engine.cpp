@@ -61,6 +61,8 @@ void VioGpuEngine::Init(_In_ VioGpuAdapter *pAdapter)
     KeInitializeEvent(&m_Idle, NotificationEvent, TRUE);
     m_Stopping = FALSE;
     m_LastCompletedFence = 0;
+    m_IsReset = FALSE;
+    InitializeListHead(&m_TakenAway);
 }
 
 NTSTATUS VioGpuEngine::Start(void)
@@ -83,6 +85,8 @@ void VioGpuEngine::Stop(void)
 {
     PAGED_CODE();
 
+    // When Windows gave up on the card after a reset.
+    Restart();
     m_Stopping = TRUE;
     KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
     ZwWaitForSingleObject(m_hThread, FALSE, NULL);
@@ -182,6 +186,47 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
             break;
     }
     pAllocation->Release();
+}
+
+void VioGpuEngine::TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation)
+{
+    PAGED_CODE();
+
+    VIOGPU_MEMORY_COMMAND Command = {};
+    Command.Header.Type = Type;
+    Command.Header.Size = sizeof(Command);
+    Command.pAllocation = pAllocation;
+    Command.Place = -1;
+    pAllocation->AddRef();
+    TAKEN_AWAY *pTaken = new (NonPagedPoolNx) TAKEN_AWAY;
+    if (pTaken == NULL)
+    {
+        // Better too early than never: another allocation gets the place.
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s no memory\n", __FUNCTION__));
+        RunMemory(&Command, FALSE);
+        return;
+    }
+    pTaken->Command = Command;
+    InsertTailList(&m_TakenAway, &pTaken->Entry);
+}
+
+void VioGpuEngine::Restart(void)
+{
+    PAGED_CODE();
+
+    UINT Count = 0;
+    while (!IsListEmpty(&m_TakenAway))
+    {
+        TAKEN_AWAY *pTaken = CONTAINING_RECORD(RemoveHeadList(&m_TakenAway), TAKEN_AWAY, Entry);
+        RunMemory(&pTaken->Command, FALSE);
+        delete pTaken;
+        Count++;
+    }
+    m_IsReset = FALSE;
+    if (Count != 0)
+    {
+        DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %u allocations taken away\n", __FUNCTION__, Count));
+    }
 }
 
 // However long the host takes: Windows decides when it is too long, and resets the engine. What the host refuses, or
@@ -614,6 +659,7 @@ void VioGpuEngine::Reset(void)
     KeWaitForSingleObject(&m_Idle, Executive, KernelMode, FALSE, NULL);
     DbgPrint(TRACE_LEVEL_ERROR,
              ("3D: %s %lu not started, last fence %u\n", __FUNCTION__, Count, GetLastCompletedFence()));
+    m_IsReset = TRUE;
 }
 
 // dxgkrnl takes DxgkCbNotifyInterrupt at the interrupt level of the message it was told about only, as the ISR would

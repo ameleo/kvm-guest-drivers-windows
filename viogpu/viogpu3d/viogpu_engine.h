@@ -141,7 +141,18 @@ class VioGpuEngine : public VioGpuComponent
     BOOLEAN WaitIdle(ULONGLONG Deadline);
     // Drops what is queued and what the host runs, and returns once the thread touches no surface. Windows still counts
     // on what the paging buffers said of the places of its memory, so that is done. At PASSIVE_LEVEL.
+    //
+    // From then until Restart, Windows tells what it takes away from the card, whose content it counts as lost, and
+    // submits none of the paging buffers that it has made for that, which the documentation does not say. Nor should
+    // the driver use the card ("Thread Synchronization and TDR"): what there is to do waits for Restart (TakeAway).
     void Reset(void);
+    void Restart(void);
+    BOOLEAN IsReset(void) const
+    {
+        return m_IsReset;
+    }
+    // The allocation has no place, or no pages, any more: Type is VIOGPU_COMMAND_RESIDENCY or VIOGPU_COMMAND_UNMAP.
+    void TakeAway(UINT Type, _In_ VioGpuAllocation *pAllocation);
 
   private:
     struct JOB
@@ -176,6 +187,11 @@ class VioGpuEngine : public VioGpuComponent
         LARGE_INTEGER BeginTime;
         LARGE_INTEGER EndTime;
         volatile LONG References;
+    };
+    struct TAKEN_AWAY
+    {
+        LIST_ENTRY Entry;
+        VIOGPU_MEMORY_COMMAND Command;
     };
     struct NOTIFICATION
     {
@@ -218,5 +234,9 @@ class VioGpuEngine : public VioGpuComponent
     // Nothing is queued or started. Changed under m_Lock.
     KEVENT m_Idle;
     volatile BOOLEAN m_Stopping;
+    // From Reset to Restart, and what there is to take away then, in order. Only Windows's recovery uses them, in one
+    // thread.
+    volatile BOOLEAN m_IsReset;
+    LIST_ENTRY m_TakenAway;
     volatile LONG m_LastCompletedFence;
 };

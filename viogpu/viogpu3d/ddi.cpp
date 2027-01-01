@@ -730,7 +730,11 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             break;
         case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation);
-            if (pAllocation != NULL && pAllocation->IsSurface())
+            if (pAllocation != NULL && pAllocation->IsSurface() && pAdapter->GetEngine()->IsReset())
+            {
+                pAdapter->GetEngine()->TakeAway(VIOGPU_COMMAND_UNMAP, pAllocation);
+            }
+            else if (pAllocation != NULL && pAllocation->IsSurface())
             {
                 IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0) != NULL;
             }
@@ -751,6 +755,11 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                 // From the start of the segment, which the documentation does not say. The address is for the screen.
                 BOOLEAN IsThere = pNotify->Resident && pNotify->PhysicalAddress.SegmentId == SHARED_SEGMENT;
                 LONGLONG Place = IsThere ? (LONGLONG)pNotify->PhysicalAddress.SegmentOffset : -1;
+                if (!IsThere && pAdapter->GetEngine()->IsReset())
+                {
+                    pAdapter->GetEngine()->TakeAway(VIOGPU_COMMAND_RESIDENCY, pAllocation);
+                    break;
+                }
                 VIOGPU_MEMORY_COMMAND *pCommand = AddMemoryCommand(pBuildPagingBuffer,
                                                                    VIOGPU_COMMAND_RESIDENCY,
                                                                    pAllocation,
@@ -1098,10 +1107,15 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
+static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE hAdapter)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetEngine()->Restart();
+    }
     return STATUS_SUCCESS;
 }
 
