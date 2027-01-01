@@ -1,3 +1,22 @@
+# Ameleo fork: an extended viogpu display driver
+
+This is [Ameleo](https://www.ameleo.fr)'s fork of
+[virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows). Only the
+[`viogpu`](viogpu/) display driver differs. The other drivers are upstream's, unchanged.
+
+**Start with [viogpu/README.md](viogpu/README.md)**: the features, the host settings, how to install and build.
+
+| Branch | Content |
+|---|---|
+| `viogpu-2d` (default) | Michael Malyshev's series ([#1735](https://github.com/virtio-win/kvm-guest-drivers-windows/pull/1735)) with Ameleo's changes on top |
+| `viogpu-rucoder` | That series alone |
+| `viogpu-main` | Ameleo's previous driver, kept as it is. The release 100.200.323.0 comes from it |
+| `master` | A copy of upstream's |
+
+The upstream README follows.
+
+---
+
 # KVM/QEMU Windows guest drivers (virtio-win) #
 
 This repository contains KVM/QEMU Windows guest drivers, for both
