@@ -58,6 +58,8 @@ static DXGKDDI_DESTROYPROCESS VioGpu3DDestroyProcess;
 static DXGKDDI_GETROOTPAGETABLESIZE VioGpu3DGetRootPageTableSize;
 static DXGKDDI_SETROOTPAGETABLE VioGpu3DSetRootPageTable;
 static DXGKDDI_GETNODEMETADATA VioGpu3DGetNodeMetadata;
+static DXGKDDI_CALIBRATEGPUCLOCK VioGpu3DCalibrateGpuClock;
+static DXGKDDI_SETSTABLEPOWERSTATE VioGpu3DSetStablePowerState;
 static DXGKDDI_CREATECONTEXT VioGpu3DCreateContext;
 static DXGKDDI_DESTROYCONTEXT VioGpu3DDestroyContext;
 static DXGKDDI_ACQUIRESWIZZLINGRANGE VioGpu3DAcquireSwizzlingRange;
@@ -140,6 +142,9 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiGetRootPageTableSize = VioGpu3DGetRootPageTableSize;
     InitialData.DxgkDdiSetRootPageTable = VioGpu3DSetRootPageTable;
     InitialData.DxgkDdiGetNodeMetadata = VioGpu3DGetNodeMetadata;
+    // Windows 11 24H2 does not start a WDDM 2 driver without these two: its trace says so, not the documentation.
+    InitialData.DxgkDdiCalibrateGpuClock = VioGpu3DCalibrateGpuClock;
+    InitialData.DxgkDdiSetStablePowerState = VioGpu3DSetStablePowerState;
     InitialData.DxgkDdiCreateContext = VioGpu3DCreateContext;
     InitialData.DxgkDdiDestroyContext = VioGpu3DDestroyContext;
     InitialData.DxgkDdiCreateAllocation = VioGpu3DCreateAllocation;
@@ -530,6 +535,13 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
     pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     return STATUS_SUCCESS;
+}
+
+// For a tool that measures. The clocks are the host's.
+static VOID APIENTRY VioGpu3DSetStablePowerState(_In_ CONST HANDLE, _In_ CONST DXGKARG_SETSTABLEPOWERSTATE *)
+{
+    PAGED_CODE();
+    TRACE_CALL();
 }
 
 static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
@@ -952,6 +964,22 @@ static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE hAdapter,
         return STATUS_SUCCESS;
     }
     pAdapter->GetEngine()->Preempt(pPreemptCommand);
+    return STATUS_SUCCESS;
+}
+
+// Every 30 ms or so. The host does not give the clock of its GPU, and the engine runs on the processor: the clock of
+// the processor stands for both, after utmapp/viogpu-wddm.
+static NTSTATUS APIENTRY VioGpu3DCalibrateGpuClock(_In_ CONST HANDLE,
+                                                   UINT32,
+                                                   UINT32,
+                                                   _Out_ DXGKARG_CALIBRATEGPUCLOCK *pClockCalibration)
+{
+    LARGE_INTEGER Frequency;
+    LARGE_INTEGER Counter = KeQueryPerformanceCounter(&Frequency);
+    RtlZeroMemory(pClockCalibration, sizeof(*pClockCalibration));
+    pClockCalibration->GpuFrequency = (ULONGLONG)Frequency.QuadPart;
+    pClockCalibration->GpuClockCounter = (ULONGLONG)Counter.QuadPart;
+    pClockCalibration->CpuClockCounter = (ULONGLONG)Counter.QuadPart;
     return STATUS_SUCCESS;
 }
 
