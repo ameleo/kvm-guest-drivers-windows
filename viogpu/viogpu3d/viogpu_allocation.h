@@ -33,7 +33,7 @@
 
 // The surfaces Windows makes: the primary of each source, and the shadow and staging ones it copies through. They are
 // in the memory of the guest only; the host is not told about them yet. And the memory of the programs, which is on
-// the host only: nothing of it is seen from the guest yet.
+// the host: a program sees it through the shared memory (VioGpuHost3D::MapMemory).
 //
 // After the VioGpuAllocation of the viogpu3d of Max (max8rr8),
 // https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943. What describes a surface is not tied to the
@@ -70,6 +70,11 @@ struct VIOGPU_MEMORY
     // Set once, by VioGpuHost3D::CreateMemory, before the allocation is known to the program.
     UINT ResourceId;
     LONG Epoch;
+    // Where it is in the shared memory, in pages, while a device looks at it (WindowCount), under the lock.
+    FAST_MUTEX Lock;
+    UINT WindowCount;
+    ULONG FirstPage;
+    MEMORY_CACHING_TYPE Cache;
 };
 
 class VioGpuAllocation
@@ -82,6 +87,7 @@ class VioGpuAllocation
         m_Held = 0;
         m_IsSurface = TRUE;
         RtlZeroMemory(&m_Memory, sizeof(m_Memory));
+        ExInitializeFastMutex(&m_Memory.Lock);
     }
     VioGpuAllocation(_In_ CONST VIOGPU_MEMORY *pMemory) : m_Memory(*pMemory)
     {
@@ -90,6 +96,7 @@ class VioGpuAllocation
         m_Held = 0;
         m_IsSurface = FALSE;
         RtlZeroMemory(&m_Surface, sizeof(m_Surface));
+        ExInitializeFastMutex(&m_Memory.Lock);
     }
     ~VioGpuAllocation(void)
     {
@@ -158,6 +165,12 @@ struct VIOGPU_OPEN_ALLOCATION
     VIOGPU3D_DEVICE *pDevice;
     // The context of the device uses the resource on the host (VioGpuHost3D::AttachMemory).
     BOOLEAN IsAttached;
+    // Where the program sees it: an address of this process, which is referenced, and how many times it was asked for.
+    // Under the lock of the memory.
+    PVOID UserAddress;
+    PMDL pMdl;
+    PEPROCESS pProcess;
+    UINT Users;
 };
 
 // A device, whose parent is the adapter.

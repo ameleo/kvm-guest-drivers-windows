@@ -294,6 +294,55 @@ NTSTATUS VioGpuCommands::ResourceCreateHostBlob(UINT ctx_id,
     return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
 }
 
+// Shows a blob resource of the host in the shared memory, from offset on. map_info tells how to cache it there.
+NTSTATUS VioGpuCommands::ResourceMapBlob(UINT res_id, ULONGLONG offset, _Out_ PULONG map_info)
+{
+    PAGED_CODE();
+
+    *map_info = 0;
+    PGPU_VBUFFER vbuf;
+    PGPU_RES_MAP_BLOB cmd = (PGPU_RES_MAP_BLOB)AllocCmdResp(&vbuf,
+                                                            sizeof(*cmd),
+                                                            sizeof(GPU_RESP_MAP_INFO),
+                                                            VIRTIO_GPU_RESP_OK_MAP_INFO);
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+    cmd->resource_id = res_id;
+    cmd->offset = offset;
+
+    GPU_RESP_MAP_INFO answer = {};
+    NTSTATUS status = SendAndWait(m_pCtrl, vbuf, 0, &answer, sizeof(answer));
+    if (NT_SUCCESS(status))
+    {
+        *map_info = answer.map_info;
+    }
+    return status;
+}
+
+// Takes it away. Once the host has answered, its place shows nothing.
+NTSTATUS VioGpuCommands::ResourceUnmapBlob(UINT res_id)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_RES_UNMAP_BLOB cmd = (PGPU_RES_UNMAP_BLOB)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+    cmd->resource_id = res_id;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
 // Copies the EDID an answer to GET_EDID carries, which starts at its first byte, as many bytes as the host says it
 // returned and at most size. The rest of edid is cleared.
 BOOLEAN VioGpuCommands::CopyEdid(PGPU_RESP_EDID resp, PBYTE edid, ULONG size, PULONG copied)

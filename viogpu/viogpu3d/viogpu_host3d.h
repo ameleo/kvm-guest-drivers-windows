@@ -36,13 +36,14 @@
 class VioGpuAdapter;
 struct VIOGPU3D_DEVICE;
 struct VIOGPU_MEMORY;
+struct VIOGPU_OPEN_ALLOCATION;
 
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
 // (4). The driver gives the list to the programs as the host gave it, and knows none of them: the user-mode driver of a
 // protocol looks for its own.
 //
-// And the memory it shares with the guest, a window in a BAR of the device, where the host will put what the programs
-// map. A program sees nothing in it yet.
+// And the memory it shares with the guest, a window in a BAR of the device, where the host puts what the programs look
+// at, each at a place the driver chooses. A program only sees the pages of its own.
 //
 // A component of its adapter: the list is read each time the device opens, as the host may not be the same after a
 // sleep.
@@ -54,6 +55,7 @@ class VioGpuHost3D : public VioGpuComponent
   public:
     void Init(_In_ VioGpuAdapter *pAdapter);
     NTSTATUS Start(void) override;
+    void Stop(void) override;
     void Open(void) override;
     void Close(void) override;
 
@@ -90,6 +92,11 @@ class VioGpuHost3D : public VioGpuComponent
     void DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory);
     // Lets the context of a device use it, or no longer. FALSE when there was nothing to tell the host.
     BOOLEAN AttachMemory(_Inout_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_MEMORY *pMemory, BOOLEAN Attach);
+    // Shows the memory to the program that calls, for one of its devices, and undoes that once, or all of it.
+    NTSTATUS MapMemory(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen);
+    void UnmapMemory(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen, BOOLEAN All);
+    // Only takes it from the program: for when the adapter is gone. TRUE when the program saw it.
+    static BOOLEAN CloseWindow(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen);
 
   private:
     void FindSharedMemory(void);
@@ -99,7 +106,14 @@ class VioGpuHost3D : public VioGpuComponent
     }
     NTSTATUS GetCapset(_In_ CONST VIOGPU_CAPSET_REQ *pRequest);
     NTSTATUS CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_CTX_INIT_REQ *pRequest);
-    NTSTATUS QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest);
+    NTSTATUS QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest, BOOLEAN Map);
+    NTSTATUS ReleaseWindow(_In_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_RES_RELEASE_REQ *pRequest);
+    VIOGPU_OPEN_ALLOCATION *AcquireOpen(_In_ CONST VIOGPU3D_DEVICE *pDevice,
+                                        D3DKMT_HANDLE Handle,
+                                        _Out_ DXGKARGCB_RELEASEHANDLEDATA *pRelease);
+    void ReleaseOpen(_In_ CONST DXGKARGCB_RELEASEHANDLEDATA *pRelease);
+    NTSTATUS Place(_Inout_ VIOGPU_MEMORY *pMemory);
+    void Unplace(_Inout_ VIOGPU_MEMORY *pMemory);
 
     struct CAPSET
     {
@@ -113,6 +127,10 @@ class VioGpuHost3D : public VioGpuComponent
     volatile LONG64 m_Capsets;
     PHYSICAL_ADDRESS m_SharedAddress;
     ULONGLONG m_SharedSize;
+    // The pages of the shared memory that are taken, a bit each, under the lock.
+    FAST_MUTEX m_PlacesLock;
+    RTL_BITMAP m_Places;
+    PULONG m_pPlacesBuffer;
     // Changes when the device closes: the host then forgets every context, so one of another epoch is gone.
     volatile LONG m_Epoch;
     VioGpuIdr m_ContextIds;

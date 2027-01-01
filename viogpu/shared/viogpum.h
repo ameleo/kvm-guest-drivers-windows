@@ -195,8 +195,12 @@ typedef struct _VIOGPU_CREATE_MEMORY
 C_ASSERT(FIELD_OFFSET(VIOGPU_CREATE_MEMORY, Size) == 196);
 C_ASSERT(sizeof(VIOGPU_CREATE_MEMORY) == 216);
 
-// What the host has for an allocation. VIOGPU_RES_QUERY only tells.
-#define VIOGPU_RES_QUERY 0x104
+// What the host has for an allocation. VIOGPU_RES_INFO also shows it to the program, at UserVa, if it was made with
+// VIOGPU_BLOB_FLAG_USE_MAPPABLE; VIOGPU_RES_QUERY only tells. The same address is given each time until
+// VIOGPU_RES_RELEASE_WINDOW has undone every VIOGPU_RES_INFO, or the allocation is closed. D3DKMTLock2 is refused.
+#define VIOGPU_RES_INFO           0x100
+#define VIOGPU_RES_RELEASE_WINDOW 0x103
+#define VIOGPU_RES_QUERY          0x104
 #pragma pack(1)
 typedef struct _VIOGPU_RES_INFO_REQ
 {
@@ -209,11 +213,20 @@ typedef struct _VIOGPU_RES_INFO_REQ
     ULONG BlobMem;
     ULONGLONG BlobId;
     ULONGLONG Size;
-    ULONGLONG UserVa;       // out: 0
+    ULONGLONG UserVa;       // out: 0 with VIOGPU_RES_QUERY
     ULONGLONG LookupCookie; // not used
 } VIOGPU_RES_INFO_REQ;
 #pragma pack()
 C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
+
+#pragma pack(1)
+typedef struct _VIOGPU_RES_RELEASE_REQ
+{
+    UINT ResHandle;
+    ULONGLONG LookupCookie; // not used
+} VIOGPU_RES_RELEASE_REQ;
+#pragma pack()
+C_ASSERT(sizeof(VIOGPU_RES_RELEASE_REQ) == 12);
 
 // The layout helpers and drivers of other builds share. Helpers built before VIOGPU_GET_SOURCE_RESOLUTION send an
 // 8-byte VIOGPU_ESCAPE: the data of the escapes they know fits in it.

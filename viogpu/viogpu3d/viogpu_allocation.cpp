@@ -232,8 +232,8 @@ static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivate
 }
 
 // Windows counts the memory of the programs in the segment shared with the host, but where it puts it there means
-// nothing: the driver will choose the place of what is looked at. So a program may not lock it (no CpuVisible), which
-// would show it the memory of another.
+// nothing: the driver chooses the place of what is looked at (VioGpuHost3D::MapMemory). So a program may not lock it (no
+// CpuVisible), which would show it the memory of another.
 static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
 {
     PAGED_CODE();
@@ -453,6 +453,14 @@ static void CloseOpened(_In_ VIOGPU_OPEN_ALLOCATION *pOpen)
     PAGED_CODE();
 
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pOpen->pDevice->hAdapter)->GetAdapter();
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetHost3D()->UnmapMemory(pOpen, TRUE);
+    }
+    else
+    {
+        VioGpuHost3D::CloseWindow(pOpen);
+    }
     if (pOpen->IsAttached && pAdapter != NULL)
     {
         pAdapter->GetHost3D()->AttachMemory(pOpen->pDevice, pOpen->pAllocation->GetMemory(), FALSE);
@@ -499,6 +507,10 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
         }
         pOpen->pDevice = pDevice;
         pOpen->IsAttached = FALSE;
+        pOpen->UserAddress = NULL;
+        pOpen->pMdl = NULL;
+        pOpen->pProcess = NULL;
+        pOpen->Users = 0;
         if (!pOpen->pAllocation->IsSurface())
         {
             Status = OpenMemory(pOpenAllocation->Flags.Create, pInfo, pOpen);

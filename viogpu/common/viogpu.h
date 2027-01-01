@@ -71,6 +71,8 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D,
     VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D,
     VIRTIO_GPU_CMD_SUBMIT_3D,
+    VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
 
     /* cursor commands */
     VIRTIO_GPU_CMD_UPDATE_CURSOR = 0x0300,
@@ -82,6 +84,8 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_RESP_OK_CAPSET_INFO,
     VIRTIO_GPU_RESP_OK_CAPSET,
     VIRTIO_GPU_RESP_OK_EDID,
+    VIRTIO_GPU_RESP_OK_RESOURCE_UUID,
+    VIRTIO_GPU_RESP_OK_MAP_INFO,
 
     /* error responses */
     VIRTIO_GPU_RESP_ERR_UNSPEC = 0x1200,
@@ -423,6 +427,42 @@ typedef struct virtio_gpu_cmd_submit
     ULONG size;
     ULONG padding;
 } GPU_CMD_SUBMIT, *PGPU_CMD_SUBMIT;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: at offset in the shared memory region */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_map_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+    ULONGLONG offset;
+} GPU_RES_MAP_BLOB, *PGPU_RES_MAP_BLOB;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_MAP_INFO: how the guest has to cache the memory */
+#define VIRTIO_GPU_MAP_CACHE_MASK     0x0f
+#define VIRTIO_GPU_MAP_CACHE_NONE     0x00
+#define VIRTIO_GPU_MAP_CACHE_CACHED   0x01
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED 0x02
+#define VIRTIO_GPU_MAP_CACHE_WC       0x03
+#pragma pack(1)
+typedef struct virtio_gpu_resp_map_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG map_info;
+    ULONG padding;
+} GPU_RESP_MAP_INFO, *PGPU_RESP_MAP_INFO;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_unmap_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+} GPU_RES_UNMAP_BLOB, *PGPU_RES_UNMAP_BLOB;
 #pragma pack()
 
 /* A capset id names a protocol of the host; the specification numbers them from 1 to 63. */

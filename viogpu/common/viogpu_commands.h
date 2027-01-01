@@ -70,6 +70,8 @@ class VioGpuCommands
     NTSTATUS CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN attach);
     NTSTATUS Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size);
     NTSTATUS ResourceCreateHostBlob(UINT ctx_id, UINT res_id, UINT flags, ULONGLONG blob_id, ULONGLONG size);
+    NTSTATUS ResourceMapBlob(UINT res_id, ULONGLONG offset, _Out_ PULONG map_info);
+    NTSTATUS ResourceUnmapBlob(UINT res_id);
     NTSTATUS ResourceCreate2D(UINT res_id, UINT format, UINT width, UINT height);
     NTSTATUS ResourceUnref(UINT id, BOOLEAN wait = FALSE);
     NTSTATUS SetScanout(UINT scan_id, UINT res_id, UINT width, UINT height, UINT x, UINT y, BOOLEAN wait = FALSE);
