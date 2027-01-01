@@ -104,8 +104,11 @@ class VioGpuHost3D : public VioGpuComponent
                   _In_reads_(PageCount) CONST PFN_NUMBER *pPages,
                   UINT PageCount);
     // Shows Count rows of an image of a program to the processor, from First, while Windows has it in the shared
-    // memory. It stays there until CloseRows, which follows each success.
+    // memory. It stays there until CloseRows, which follows each success. The lock of the memory is held until then.
+    _When_(return >= 0, _IRQL_raises_(APC_LEVEL) _IRQL_saves_global_(OldIrql, pMemory))
+    _When_(return >= 0, _At_(pRows->pPixels, _Post_notnull_))
     NTSTATUS OpenRows(_Inout_ VIOGPU_MEMORY *pMemory, UINT First, UINT Count, _Out_ VIOGPU_ROWS *pRows);
+    _IRQL_requires_(APC_LEVEL) _IRQL_restores_global_(OldIrql, pMemory)
     void CloseRows(_Inout_ VIOGPU_MEMORY *pMemory, _In_ CONST VIOGPU_ROWS *pRows);
     VioGpuPagingSpace *GetPagingSpace(void)
     {

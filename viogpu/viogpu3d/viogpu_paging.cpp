@@ -114,10 +114,11 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
     ExReleaseFastMutex(&m_Lock);
 }
 
+_Use_decl_annotations_
 BOOLEAN VioGpuPagingSpace::GetPages(D3DGPU_VIRTUAL_ADDRESS Address,
                                     UINT Segment,
                                     UINT Count,
-                                    _Out_writes_(Count) PFN_NUMBER *pPages)
+                                    PFN_NUMBER *pPages)
 {
     PAGED_CODE();
 

@@ -679,7 +679,8 @@ static NTSTATUS CopyPages(_Inout_updates_bytes_(Count *PAGE_SIZE) UCHAR *pHost,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS VioGpuHost3D::OpenRows(_Inout_ VIOGPU_MEMORY *pMemory, UINT First, UINT Count, _Out_ VIOGPU_ROWS *pRows)
+_Use_decl_annotations_
+NTSTATUS VioGpuHost3D::OpenRows(VIOGPU_MEMORY *pMemory, UINT First, UINT Count, VIOGPU_ROWS *pRows)
 {
     PAGED_CODE();
 
@@ -711,7 +712,8 @@ NTSTATUS VioGpuHost3D::OpenRows(_Inout_ VIOGPU_MEMORY *pMemory, UINT First, UINT
     return STATUS_SUCCESS;
 }
 
-void VioGpuHost3D::CloseRows(_Inout_ VIOGPU_MEMORY *pMemory, _In_ CONST VIOGPU_ROWS *pRows)
+_Use_decl_annotations_
+void VioGpuHost3D::CloseRows(VIOGPU_MEMORY *pMemory, CONST VIOGPU_ROWS *pRows)
 {
     PAGED_CODE();
     MmUnmapIoSpace(pRows->pMapped, pRows->MappedSize);

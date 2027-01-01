@@ -44,7 +44,10 @@ class VioGpuPagingSpace
     void Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate);
     // The numbers of the Count pages from this address, in the memory of the guest (segment 0), or in a segment, from
     // its start. FALSE when one of them is not known to be there.
-    BOOLEAN GetPages(D3DGPU_VIRTUAL_ADDRESS Address, UINT Segment, UINT Count, _Out_writes_(Count) PFN_NUMBER *pPages);
+    _Success_(return) BOOLEAN GetPages(D3DGPU_VIRTUAL_ADDRESS Address,
+                                       UINT Segment,
+                                       UINT Count,
+                                       _Out_writes_(Count) PFN_NUMBER *pPages);
 
   private:
     enum : UINT
