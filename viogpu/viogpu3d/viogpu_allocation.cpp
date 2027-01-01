@@ -28,6 +28,8 @@
  */
 
 #include "helper.h"
+#include "driver.h"
+#include "viogpudo.h"
 #include "baseobj.h"
 #include "viogpu_allocation.h"
 
@@ -38,7 +40,59 @@
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
 
-#define SURFACE_BYTES_PER_PIXEL 4
+void VioGpuAllocation::ClearPages(void)
+{
+    PAGED_CODE();
+
+    m_Address.QuadPart = 0;
+    if (m_pMdl != NULL)
+    {
+        // Ends the mapping of Map too.
+        IoFreeMdl(m_pMdl);
+        m_pMdl = NULL;
+    }
+}
+
+void VioGpuAllocation::SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount)
+{
+    PAGED_CODE();
+
+    ClearPages();
+    m_Address = Address;
+
+    SIZE_T Size = (SIZE_T)m_Surface.Pitch * m_Surface.Height;
+    SIZE_T Offset = (SIZE_T)MdlOffset * PAGE_SIZE;
+    // Only a surface mapped whole can be read or written here. And a partial MDL shares the mapping of its source when
+    // there is one, which would end with it.
+    if (pMdl == NULL || MmGetMdlByteOffset(pMdl) != 0 || Offset + Size > MmGetMdlByteCount(pMdl) ||
+        PageCount < BYTES_TO_PAGES(Size) || (pMdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s %p: %Iu pages from %lu not taken, MDL of %lu bytes, flags 0x%X\n",
+                  __FUNCTION__,
+                  this,
+                  PageCount,
+                  MdlOffset,
+                  pMdl != NULL ? MmGetMdlByteCount(pMdl) : 0,
+                  pMdl != NULL ? pMdl->MdlFlags : 0));
+        return;
+    }
+    PVOID VirtualAddress = (PUCHAR)MmGetMdlVirtualAddress(pMdl) + Offset;
+    m_pMdl = IoAllocateMdl(VirtualAddress, (ULONG)Size, FALSE, FALSE, NULL);
+    if (m_pMdl == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p: no memory\n", __FUNCTION__, this));
+        return;
+    }
+    IoBuildPartialMdl(pMdl, m_pMdl, VirtualAddress, (ULONG)Size);
+}
+
+PVOID VioGpuAllocation::Map(void)
+{
+    PAGED_CODE();
+    // The pages keep the cache type they have.
+    return m_pMdl != NULL ? MmGetSystemAddressForMdlSafe(m_pMdl, NormalPagePriority | MdlMappingNoExecute) : NULL;
+}
 
 static BOOLEAN IsFormatSupported(D3DDDIFORMAT Format)
 {
@@ -252,9 +306,12 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
     return STATUS_SUCCESS;
 }
 
-NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation)
+NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation)
 {
     PAGED_CODE();
+
+    PDXGKRNL_INTERFACE pDxgkInterface =
+        reinterpret_cast<VioGpuDod *>(reinterpret_cast<VIOGPU3D_OBJECT *>(hDevice)->hParent)->GetDxgkInterface();
 
     NTSTATUS Status = STATUS_SUCCESS;
     UINT Opened = 0;
@@ -267,9 +324,18 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE, _In_ CONST DXGKARG_O
             Status = STATUS_NO_MEMORY;
             break;
         }
-        pOpen->hAllocation = pInfo->hAllocation;
+        DXGKARGCB_GETHANDLEDATA HandleData = {};
+        HandleData.hObject = pInfo->hAllocation;
+        HandleData.Type = DXGK_HANDLE_ALLOCATION;
+        pOpen->pAllocation = reinterpret_cast<VioGpuAllocation *>(pDxgkInterface->DxgkCbGetHandleData(&HandleData));
+        if (pOpen->pAllocation == NULL)
+        {
+            delete pOpen;
+            Status = STATUS_INVALID_HANDLE;
+            break;
+        }
         pInfo->hDeviceSpecificAllocation = pOpen;
-        DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s 0x%X as %p\n", __FUNCTION__, pInfo->hAllocation, pOpen));
+        DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p as %p\n", __FUNCTION__, pOpen->pAllocation, pOpen));
     }
 
     if (!NT_SUCCESS(Status))

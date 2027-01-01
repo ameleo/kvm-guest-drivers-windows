@@ -1,0 +1,139 @@
+/*
+ * Copyright (C) 2019-2022 Red Hat, Inc.
+ *
+ * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met :
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and / or other materials provided with the distribution.
+ * 3. Neither the names of the copyright holders nor the names of their contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+#pragma once
+#include "helper.h"
+#include "viogpu_component.h"
+
+class VioGpuAdapter;
+class VioGpuAllocation;
+
+// What is in a DMA buffer: commands one after the other, each with this in front. Another kind of work, as the one of a
+// 3D protocol, is another type, which VioGpuEngine::Execute runs.
+enum VIOGPU_COMMAND_TYPE
+{
+    VIOGPU_COMMAND_COPY = 1,
+};
+
+struct VIOGPU_COMMAND
+{
+    UINT Type;
+    // Of the whole command, this included.
+    UINT Size;
+};
+
+// Copies rectangles from a surface to another of the same pixels. DxgkDdiPresent has checked them against both.
+struct VIOGPU_COPY_COMMAND
+{
+    VIOGPU_COMMAND Header;
+    VioGpuAllocation *pSource;
+    VioGpuAllocation *pDestination;
+    // From a place in the destination to the one in the source.
+    INT OffsetX;
+    INT OffsetY;
+    UINT RectCount;
+    RECT Rects[ANYSIZE_ARRAY];
+};
+
+// The private data of a DMA buffer, a record for each call that wrote to it: DxgkDdiSubmitCommand gives the address of
+// the private data, but only the physical one of the buffer.
+#define VIOGPU_DMA_RECORD_MAGIC 0x414D4456 // 'VDMA'
+struct VIOGPU_DMA_RECORD
+{
+    UINT Magic;
+    UINT Size;
+    VOID *pCommands;
+};
+
+// The engine of the adapter: a thread that runs, one at a time and in order, the DMA buffers Windows submits, and tells
+// Windows when each has ended. It works on the memory of the guest only; the host is not involved yet.
+//
+// A component of its adapter. The thread lives from Start to Stop, and ends with nothing left in the queue.
+//
+// After the VioGpuCommander of the viogpu3d of Max (max8rr8),
+// https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943.
+class VioGpuEngine : public VioGpuComponent
+{
+  public:
+    void Init(_In_ VioGpuAdapter *pAdapter);
+    NTSTATUS Start(void) override;
+    void Stop(void) override;
+
+    // At DISPATCH_LEVEL or below.
+    void Submit(_In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand);
+    void Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand);
+    UINT GetLastCompletedFence(void) const
+    {
+        return (UINT)m_LastCompletedFence;
+    }
+    // Drops what is queued, and returns once the thread touches no surface. At PASSIVE_LEVEL.
+    void Reset(void);
+
+  private:
+    struct JOB
+    {
+        LIST_ENTRY Entry;
+        // DXGK_INTERRUPT_DMA_COMPLETED for a DMA buffer, DXGK_INTERRUPT_DMA_PREEMPTED for a preemption, which is
+        // answered when its turn comes: all that was submitted before has completed then.
+        DXGK_INTERRUPT_TYPE Kind;
+        UINT Fence;
+        UINT NodeOrdinal;
+        UINT EngineOrdinal;
+        CONST VIOGPU_DMA_RECORD *pRecords;
+        UINT RecordCount;
+    };
+    struct NOTIFICATION
+    {
+        VioGpuEngine *pEngine;
+        CONST JOB *pJob;
+    };
+
+    void Queue(_In_ JOB *pJob);
+    static KSTART_ROUTINE ThreadRoutine;
+    void Run(void);
+    static void Execute(_In_ CONST JOB *pJob);
+    static void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
+    // Marks the surfaces of a job as in use, or no longer.
+    static void Hold(_In_ CONST JOB *pJob, BOOLEAN Held);
+    void Notify(_In_ CONST JOB *pJob);
+    static KSYNCHRONIZE_ROUTINE NotifyAtInterruptLevel;
+
+    VioGpuAdapter *m_pAdapter;
+    HANDLE m_hThread;
+    KSPIN_LOCK m_Lock;
+    // Under m_Lock: the jobs not started, and how many times Reset ran.
+    LIST_ENTRY m_Jobs;
+    ULONG m_Resets;
+    // There is something to do, or the thread is to end.
+    KEVENT m_Work;
+    // The queue is empty and the thread runs no job. Changed under m_Lock.
+    KEVENT m_Idle;
+    volatile BOOLEAN m_Stopping;
+    volatile LONG m_LastCompletedFence;
+};

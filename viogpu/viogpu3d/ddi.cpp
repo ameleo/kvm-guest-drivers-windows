@@ -42,8 +42,8 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 
 // What a full display miniport driver has on top of viogpudo, which brings the rest: its files are built into this
 // driver. Step by step: this is the declaration to Windows, and the least each function may do by its documentation.
-// There is one segment, surfaces in it (viogpu_allocation.cpp), and no work for the GPU yet. Every call is traced, to
-// tell which ones Windows makes.
+// There is one segment, surfaces in it (viogpu_allocation.cpp), and an engine that copies between them
+// (viogpu_engine.cpp). Every call is traced, to tell which ones Windows makes.
 //
 // The documentation of each is at
 // learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
@@ -233,11 +233,6 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
 }
 
 // A device and a context hold nothing yet, but Windows needs a handle for each.
-struct VIOGPU3D_OBJECT
-{
-    HANDLE hParent;
-};
-
 static HANDLE CreateObject(HANDLE hParent)
 {
     PAGED_CODE();
@@ -284,10 +279,10 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
         return STATUS_NO_MEMORY;
     }
     pCreateContext->hContext = hObject;
-    // The buffers Windows makes for the context: small ones, as no command goes into them yet.
+    // The buffers Windows makes for the context. DxgkDdiPresent goes on in another one when a page is not enough.
     pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
     pCreateContext->ContextInfo.DmaBufferSegmentSet = 0;
-    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 0;
+    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 4 * sizeof(VIOGPU_DMA_RECORD);
     pCreateContext->ContextInfo.AllocationListSize = 16;
     pCreateContext->ContextInfo.PatchLocationListSize = 16;
     return STATUS_SUCCESS;
@@ -315,35 +310,49 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
     return STATUS_SUCCESS;
 }
 
-// Any error but the two it names is a bugcheck. The host does not read the pages of the segment yet, so there is nowhere
-// to map them: only the address of a surface is kept. To be written with the first thing that reads them.
+// Any error but the two it names is a bugcheck. The host does not read the pages of the segment yet, so there is
+// nowhere to map them: a surface keeps them, for the engine. To be written with the first thing that reads them.
 static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s operation %d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
 
-    PHYSICAL_ADDRESS Address = {};
+    // Without an allocation, it is a buffer of Windows.
+    VioGpuAllocation *pAllocation = NULL;
     if (pBuildPagingBuffer->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT)
     {
-        // Without an allocation, it is a buffer of Windows. Another part of a surface mapped in parts says nothing of
-        // where it starts.
-        if (pBuildPagingBuffer->MapApertureSegment.hAllocation != NULL &&
-            pBuildPagingBuffer->MapApertureSegment.MdlOffset == 0)
-        {
-            Address.QuadPart = APERTURE_SEGMENT_ADDRESS +
-                               (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
-            reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->MapApertureSegment.hAllocation)
-                ->SetAddress(Address);
-        }
+        pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->MapApertureSegment.hAllocation);
     }
     else if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT)
     {
-        if (pBuildPagingBuffer->UnmapApertureSegment.hAllocation != NULL)
-        {
-            reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation)
-                ->SetAddress(Address);
-        }
+        pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation);
+    }
+    if (pAllocation == NULL)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    // The change is made here, not in the paging buffer, so the engine must be done with the surface. Windows waits
+    // for it, and calls again.
+    if (pAllocation->IsHeld())
+    {
+        DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p is in use\n", __FUNCTION__, pAllocation));
+        return STATUS_GRAPHICS_ALLOCATION_BUSY;
+    }
+    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT)
+    {
+        PHYSICAL_ADDRESS Address;
+        Address.QuadPart = APERTURE_SEGMENT_ADDRESS +
+                           (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
+        pAllocation->SetPages(Address,
+                              pBuildPagingBuffer->MapApertureSegment.pMdl,
+                              pBuildPagingBuffer->MapApertureSegment.MdlOffset,
+                              pBuildPagingBuffer->MapApertureSegment.NumberOfPages);
+    }
+    else
+    {
+        pAllocation->ClearPages();
     }
     return STATUS_SUCCESS;
 }
@@ -383,26 +392,155 @@ static NTSTATUS APIENTRY VioGpu3DRender(_In_ CONST HANDLE, _Inout_ DXGKARG_RENDE
     return STATUS_INVALID_PARAMETER;
 }
 
-static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRESENT *)
+// The same bytes for the same colors, whether the fourth one is alpha or nothing.
+static BOOLEAN ArePixelsAlike(D3DDDIFORMAT First, D3DDDIFORMAT Second)
 {
     PAGED_CODE();
-    TRACE_CALL();
-    return STATUS_INSUFFICIENT_RESOURCES;
+    BOOLEAN FirstIsBgr = First == D3DDDIFMT_A8R8G8B8 || First == D3DDDIFMT_X8R8G8B8;
+    BOOLEAN SecondIsBgr = Second == D3DDDIFMT_A8R8G8B8 || Second == D3DDDIFMT_X8R8G8B8;
+    return FirstIsBgr == SecondIsBgr;
 }
 
-// The GPU has done all it was given, which is nothing.
-static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE, _Inout_ DXGKARG_QUERYCURRENTFENCE *pCurrentFence)
+static VioGpuAllocation *GetPresentAllocation(_In_ CONST DXGKARG_PRESENT *pPresent, UINT Index)
 {
     PAGED_CODE();
-    TRACE_CALL();
-    pCurrentFence->CurrentFence = 0;
+    VIOGPU_OPEN_ALLOCATION *pOpen =
+        reinterpret_cast<VIOGPU_OPEN_ALLOCATION *>(pPresent->pAllocationList[Index].hDeviceSpecificAllocation);
+    return pOpen != NULL ? pOpen->pAllocation : NULL;
+}
+
+// Writes a copy into the DMA buffer. Only a plain one: no stretching, rotation, color key, fill or conversion, which
+// are traced, to tell whether Windows needs them.
+static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE, _Inout_ DXGKARG_PRESENT *pPresent)
+{
+    PAGED_CODE();
+
+    CONST RECT *pSrc = &pPresent->SrcRect;
+    CONST RECT *pDst = &pPresent->DstRect;
+    DXGK_PRESENTFLAGS Blt = {};
+    Blt.Blt = 1;
+    if (pPresent->Flags.Value != Blt.Value || pSrc->right - pSrc->left != pDst->right - pDst->left ||
+        pSrc->bottom - pSrc->top != pDst->bottom - pDst->top)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: flags 0x%X, (%d,%d)-(%d,%d) to (%d,%d)-(%d,%d)\n",
+                  __FUNCTION__,
+                  pPresent->Flags.Value,
+                  pSrc->left,
+                  pSrc->top,
+                  pSrc->right,
+                  pSrc->bottom,
+                  pDst->left,
+                  pDst->top,
+                  pDst->right,
+                  pDst->bottom));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    VioGpuAllocation *pSource = GetPresentAllocation(pPresent, DXGK_PRESENT_SOURCE_INDEX);
+    VioGpuAllocation *pDestination = GetPresentAllocation(pPresent, DXGK_PRESENT_DESTINATION_INDEX);
+    if (pSource == NULL || pDestination == NULL || pSource == pDestination)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s refused: from %p to %p\n", __FUNCTION__, pSource, pDestination));
+        return STATUS_INVALID_HANDLE;
+    }
+    CONST VIOGPU_SURFACE *pFrom = pSource->GetSurface();
+    CONST VIOGPU_SURFACE *pTo = pDestination->GetSurface();
+    if (!ArePixelsAlike(pFrom->Format, pTo->Format))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: format %d to %d\n", __FUNCTION__, pFrom->Format, pTo->Format));
+        return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+    }
+
+    CONST UINT HeaderSize = FIELD_OFFSET(VIOGPU_COPY_COMMAND, Rects);
+    if (pPresent->DmaSize < HeaderSize + sizeof(RECT) ||
+        pPresent->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_RECORD) || pPresent->PatchLocationListOutSize < 2)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s refused: %u bytes, %u private, %u patch locations\n",
+                  __FUNCTION__,
+                  pPresent->DmaSize,
+                  pPresent->DmaBufferPrivateDataSize,
+                  pPresent->PatchLocationListOutSize));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    VIOGPU_COPY_COMMAND *pCopy = (VIOGPU_COPY_COMMAND *)pPresent->pDmaBuffer;
+    pCopy->Header.Type = VIOGPU_COMMAND_COPY;
+    pCopy->pSource = pSource;
+    pCopy->pDestination = pDestination;
+    pCopy->OffsetX = pSrc->left - pDst->left;
+    pCopy->OffsetY = pSrc->top - pDst->top;
+    pCopy->RectCount = 0;
+
+    // The whole rectangle when there are no parts. Each part is cut to both surfaces.
+    CONST RECT *pParts = pPresent->SubRectCnt != 0 ? pPresent->pDstSubRects : pDst;
+    UINT PartCount = pPresent->SubRectCnt != 0 ? pPresent->SubRectCnt : 1;
+    UINT Room = (pPresent->DmaSize - HeaderSize) / sizeof(RECT);
+    LONG Left = max(max(pDst->left, 0), -pCopy->OffsetX);
+    LONG Top = max(max(pDst->top, 0), -pCopy->OffsetY);
+    LONG Right = min(min(pDst->right, (LONG)pTo->Width), (LONG)pFrom->Width - pCopy->OffsetX);
+    LONG Bottom = min(min(pDst->bottom, (LONG)pTo->Height), (LONG)pFrom->Height - pCopy->OffsetY);
+    UINT Part = pPresent->MultipassOffset;
+    for (; Part < PartCount && pCopy->RectCount < Room; Part++)
+    {
+        RECT Rect;
+        Rect.left = max(pParts[Part].left, Left);
+        Rect.top = max(pParts[Part].top, Top);
+        Rect.right = min(pParts[Part].right, Right);
+        Rect.bottom = min(pParts[Part].bottom, Bottom);
+        if (Rect.left < Rect.right && Rect.top < Rect.bottom)
+        {
+            pCopy->Rects[pCopy->RectCount++] = Rect;
+        }
+    }
+    pCopy->Header.Size = HeaderSize + pCopy->RectCount * sizeof(RECT);
+
+    VIOGPU_DMA_RECORD *pRecord = (VIOGPU_DMA_RECORD *)pPresent->pDmaBufferPrivateData;
+    pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
+    pRecord->Size = pCopy->Header.Size;
+    pRecord->pCommands = pCopy;
+
+    // Nothing in the buffer is an address to patch, but both surfaces have to be listed: Windows maps them for it.
+    RtlZeroMemory(pPresent->pPatchLocationListOut, 2 * sizeof(D3DDDI_PATCHLOCATIONLIST));
+    pPresent->pPatchLocationListOut[0].AllocationIndex = DXGK_PRESENT_SOURCE_INDEX;
+    pPresent->pPatchLocationListOut[1].AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX;
+
+    pPresent->pDmaBuffer = (PUCHAR)pPresent->pDmaBuffer + pCopy->Header.Size;
+    pPresent->pDmaBufferPrivateData = pRecord + 1;
+    pPresent->pPatchLocationListOut += 2;
+
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s %p to %p, %u parts of %u\n", __FUNCTION__, pSource, pDestination, pCopy->RectCount, PartCount));
+    if (Part < PartCount)
+    {
+        pPresent->MultipassOffset = Part;
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE)
+// Every completion has been reported by then: the engine reports each as it ends.
+static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE hAdapter,
+                                                   _Inout_ DXGKARG_QUERYCURRENTFENCE *pCurrentFence)
+{
+    PAGED_CODE();
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    pCurrentFence->CurrentFence = pAdapter != NULL ? pAdapter->GetEngine()->GetLastCompletedFence() : 0;
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %u\n", __FUNCTION__, pCurrentFence->CurrentFence));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
     PAGED_CODE();
     TRACE_CALL();
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetEngine()->Reset();
+    }
     return STATUS_SUCCESS;
 }
 
@@ -419,8 +557,7 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE)
 #pragma code_seg(push)
 #pragma code_seg()
 
-// An error from any of the next three is a bugcheck. A command submitted is not completed yet: Windows then takes the
-// GPU as hung.
+// An error from any of the next three is a bugcheck.
 
 static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PATCH *)
 {
@@ -428,17 +565,29 @@ static NTSTATUS APIENTRY VioGpu3DPatch(_In_ CONST HANDLE, _In_ CONST DXGKARG_PAT
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE, _In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand)
+static NTSTATUS APIENTRY VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter,
+                                               _In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand)
 {
-    DbgPrint(TRACE_LEVEL_ERROR,
-             ("3D: %s fence %u, not completed yet\n", __FUNCTION__, pSubmitCommand->SubmissionFenceId));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
+        return STATUS_SUCCESS;
+    }
+    pAdapter->GetEngine()->Submit(pSubmitCommand);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE, _In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
+static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE hAdapter,
+                                                _In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
 {
-    DbgPrint(TRACE_LEVEL_ERROR,
-             ("3D: %s fence %u, not completed yet\n", __FUNCTION__, pPreemptCommand->PreemptionFenceId));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s without an adapter\n", __FUNCTION__));
+        return STATUS_SUCCESS;
+    }
+    pAdapter->GetEngine()->Preempt(pPreemptCommand);
     return STATUS_SUCCESS;
 }
 

@@ -40,6 +40,9 @@
 #include "viogpu_vsync.h"
 #include "viogpu_helper.h"
 #include "viogpu_hostdisplays.h"
+#if defined(VIOGPU3D)
+#include "viogpu_engine.h"
+#endif
 
 #pragma pack(push)
 #pragma pack(1)
@@ -92,6 +95,12 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return &m_Cursor;
     }
+#if defined(VIOGPU3D)
+    VioGpuEngine *GetEngine(void)
+    {
+        return &m_Engine;
+    }
+#endif
     VioGpuVSync *GetVSync(void)
     {
         return &m_VSync;
@@ -227,6 +236,9 @@ class VioGpuAdapter : IVioGpuPCI
     static BOOLEAN InterruptsOffCb(PVOID Context);
     VioGpuCursor m_Cursor;
     VioGpuVSync m_VSync;
+#if defined(VIOGPU3D)
+    VioGpuEngine m_Engine;
+#endif
     VioGpuHelperChannel m_HelperChannel;
     VioGpuHostDisplays m_HostDisplays;
     // The components, in the order they open (VioGpuComponent): how many there are, how many of them started, and

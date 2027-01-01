@@ -2681,7 +2681,12 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
     m_HostDisplays.Init(this);
     // VioGpuHostDisplays last: its thread reads the host only once every other part is open, and is idle before any
     // of them closes.
+#if defined(VIOGPU3D)
+    m_Engine.Init(this);
+    VioGpuComponent *Components[] = {&m_Engine, &m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
+#else
     VioGpuComponent *Components[] = {&m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
+#endif
     C_ASSERT(ARRAYSIZE(Components) <= VIOGPU_MAX_COMPONENTS);
     for (m_ComponentCount = 0; m_ComponentCount < ARRAYSIZE(Components); ++m_ComponentCount)
     {

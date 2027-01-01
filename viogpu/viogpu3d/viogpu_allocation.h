@@ -47,6 +47,7 @@ DXGKDDI_CLOSEALLOCATION VioGpu3DCloseAllocation;
 // The private data of an allocation. VioGpu3DGetStandardAllocationDriverData writes it and Windows hands it back to
 // VioGpu3DCreateAllocation, but a program can send its own: none of it is used before IsSurfaceValid.
 #define VIOGPU_SURFACE_MAGIC 0x46535756 // 'VWSF'
+#define SURFACE_BYTES_PER_PIXEL 4
 struct VIOGPU_SURFACE
 {
     UINT Magic;
@@ -64,16 +65,12 @@ class VioGpuAllocation
     VioGpuAllocation(_In_ CONST VIOGPU_SURFACE *pSurface) : m_Surface(*pSurface)
     {
         m_Address.QuadPart = 0;
+        m_pMdl = NULL;
+        m_Held = 0;
     }
-
-    // Where Windows mapped it in the aperture segment, 0 while it is not.
-    PHYSICAL_ADDRESS GetAddress(void) const
+    ~VioGpuAllocation(void)
     {
-        return m_Address;
-    }
-    void SetAddress(PHYSICAL_ADDRESS Address)
-    {
-        m_Address = Address;
+        ClearPages();
     }
 
     CONST VIOGPU_SURFACE *GetSurface(void) const
@@ -81,13 +78,52 @@ class VioGpuAllocation
         return &m_Surface;
     }
 
+    // Where Windows mapped it in the aperture segment, 0 while it is not.
+    PHYSICAL_ADDRESS GetAddress(void) const
+    {
+        return m_Address;
+    }
+
+    // Windows mapped these pages, whole or not, at this address of the segment.
+    void SetPages(PHYSICAL_ADDRESS Address, _In_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount);
+    void ClearPages(void);
+    // The address of the surface for the processor, NULL if its pages are not known. Valid until ClearPages, which
+    // does not run while the surface is held.
+    PVOID Map(void);
+
+    // The engine has work on it: at any IRQL.
+    void Hold(BOOLEAN Held)
+    {
+        if (Held)
+        {
+            InterlockedIncrement(&m_Held);
+        }
+        else
+        {
+            InterlockedDecrement(&m_Held);
+        }
+    }
+    BOOLEAN IsHeld(void) const
+    {
+        return m_Held != 0;
+    }
+
   private:
     VIOGPU_SURFACE m_Surface;
     PHYSICAL_ADDRESS m_Address;
+    // Our own description of its pages: how long the one of Windows lasts is not documented.
+    PMDL m_pMdl;
+    volatile LONG m_Held;
 };
 
 // An allocation opened by a device.
 struct VIOGPU_OPEN_ALLOCATION
 {
-    D3DKMT_HANDLE hAllocation;
+    VioGpuAllocation *pAllocation;
+};
+
+// A device, whose parent is the adapter, or a context, whose parent is the device.
+struct VIOGPU3D_OBJECT
+{
+    HANDLE hParent;
 };
