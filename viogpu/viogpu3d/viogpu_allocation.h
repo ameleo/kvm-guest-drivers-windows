@@ -36,7 +36,7 @@
 
 // The surfaces Windows makes: the primary of each source, and the shadow and staging ones it copies through. They are
 // in the memory of the guest only; the host is not told about them yet. And the memory of the programs, which is on
-// the host: a program sees it through the shared memory (VioGpuHost3D::MapMemory).
+// the host: a program sees it through the shared memory, where Windows puts what it may lock (D3DKMTLock2).
 //
 // After the VioGpuAllocation of the viogpu3d of Max (max8rr8),
 // https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943. What describes a surface is not tied to the
@@ -84,17 +84,15 @@ struct VIOGPU_MEMORY
     ULONGLONG BlobId;
     ULONGLONG Size;
     VIOGPU_PICTURE Picture;
-    // VIOGPU_BLOB_FLAG_BY_WINDOWS: where the host shows it in the whole shared memory, -1 for nowhere, under the lock.
-    BOOLEAN IsByWindows;
+    // The processor may look at it: where the host shows it in the shared memory, -1 for nowhere, and how the host
+    // caches it, under the lock.
+    BOOLEAN IsVisible;
+    FAST_MUTEX Lock;
     LONGLONG PlacedAt;
+    MEMORY_CACHING_TYPE Cache;
     // Set once, by VioGpuHost3D::CreateMemory, before the allocation is known to the program.
     UINT ResourceId;
     LONG Epoch;
-    // Where it is in the shared memory, in pages, while a device looks at it (WindowCount), under the lock.
-    FAST_MUTEX Lock;
-    UINT WindowCount;
-    ULONG FirstPage;
-    MEMORY_CACHING_TYPE Cache;
     // The devices it is open on (VIOGPU_OPEN_ALLOCATION::Entry), under the lock: a device may open it more than once.
     LIST_ENTRY Opens;
 };
@@ -152,7 +150,8 @@ class VioGpuAllocation
         return &m_Surface;
     }
 
-    // Where Windows mapped it in the aperture segment, 0 while it is not.
+    // Where Windows has it, for the GPU: a surface in the aperture segment, the image of a program for the screen in
+    // the shared memory. 0 while it is not there, and for what is not for the screen.
     PHYSICAL_ADDRESS GetAddress(void) const
     {
         return m_Address;
@@ -161,7 +160,7 @@ class VioGpuAllocation
     // Our own description of the pages that Windows maps, as how long its own lasts is not documented. NULL for pages
     // that nobody reads, or that cannot be read here.
     PMDL DescribePages(_In_opt_ PMDL pMdl, ULONG MdlOffset, SIZE_T PageCount);
-    // Windows mapped it at this address of the segment. Takes the description.
+    // Windows has it at this address. Takes the description of the pages of a surface.
     void SetPages(PHYSICAL_ADDRESS Address, _In_opt_ PMDL pOwnMdl);
     void ClearPages(void);
     // The address of these pages for the processor, NULL if they are not known. Valid until ClearPages.
@@ -215,12 +214,6 @@ struct VIOGPU_OPEN_ALLOCATION
     // host (VioGpuHost3D::AttachMemory).
     LIST_ENTRY Entry;
     BOOLEAN IsAttached;
-    // Where the program sees it: an address of this process, which is referenced, and how many times it was asked for.
-    // Under the lock of the memory.
-    PVOID UserAddress;
-    PMDL pMdl;
-    PEPROCESS pProcess;
-    UINT Users;
 };
 
 // A device, whose parent is the adapter.

@@ -86,6 +86,7 @@ static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
 #define APERTURE_SEGMENT_SIZE    0x40000000LL
 // The memory shared with the host, after it. The address is the driver's choice too.
+#define SHARED_SEGMENT           2
 #define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
 
 // The warnings are in the traces a test package has on.
@@ -199,7 +200,8 @@ C_ASSERT(sizeof(VIOGPU_MEMORY_COMMAND) + (TRANSFER_MAX >> PAGE_SHIFT) * sizeof(P
 // viogpu3d of Max (max8rr8), https://github.com/virtio-win/kvm-guest-drivers-windows/pull/943.
 //
 // Then the memory shared with the host, when there is some, after utmapp/viogpu-wddm: memory of the GPU, which the
-// processor sees too. No surface may go there yet (SupportedWriteSegmentSet), so Windows has nothing to put in it.
+// processor sees too, where Windows puts what the programs look at and the images for the screen. And the memory of the
+// GPU that the processor does not see, for the rest.
 static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
     PAGED_CODE();
@@ -217,8 +219,7 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
 
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
     ULONGLONG SharedSize = pAdapter != NULL ? pAdapter->GetHost3D()->GetSharedSize() : 0;
-    ULONGLONG OwnSize = pAdapter != NULL ? pAdapter->GetHost3D()->GetOwnSize() : 0;
-    pSegmentInfo->NbSegment = SharedSize == 0 ? 1 : OwnSize == SharedSize ? 2 : 3;
+    pSegmentInfo->NbSegment = SharedSize == 0 ? 1 : 3;
     if (pSegment == NULL)
     {
         return STATUS_SUCCESS;
@@ -249,26 +250,22 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
         // CacheCoherent is for aperture segments only, whatever the host maps.
         pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + Stride);
         RtlZeroMemory(pSegment, sizeof(*pSegment));
+        // Not said to be preserved: Windows then takes what is there to the memory of the guest before a sleep, which
+        // takes the shared memory away while the programs still run, and brings it back after.
         pSegment->Flags.CpuVisible = TRUE;
-        // Nothing to save before a sleep.
-        pSegment->Flags.PreservedDuringStandby = pAdapter->GetHost3D()->KeepsStateInD3();
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
         pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
-        pSegment->Size = (SIZE_T)OwnSize;
+        pSegment->Size = (SIZE_T)SharedSize;
         pSegment->CommitLimit = pSegment->Size;
-    }
-    if (OwnSize != SharedSize)
-    {
-        // And the end of it, where Windows chooses the places, and has the programs see them (D3DKMTLock2). Not said to
-        // be preserved: Windows then takes what is there to the memory of the guest before a sleep, which takes the
-        // shared memory away while the programs still run, and brings it back after.
-        DXGK_SEGMENTDESCRIPTOR4 ByWindows = *pSegment;
-        ByWindows.Flags.PreservedDuringStandby = 0;
-        ByWindows.BaseAddress.QuadPart += (LONGLONG)OwnSize;
-        ByWindows.CpuTranslatedAddress.QuadPart += (LONGLONG)OwnSize;
-        ByWindows.Size = (SIZE_T)(SharedSize - OwnSize);
-        ByWindows.CommitLimit = ByWindows.Size;
-        *(DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + 2 * Stride) = ByWindows;
+
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + 2 * Stride);
+        RtlZeroMemory(pSegment, sizeof(*pSegment));
+        // Nothing to save before a sleep.
+        pSegment->Flags.PreservedDuringStandby = pAdapter->GetHost3D()->KeepsStateInD3();
+        pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS + (LONGLONG)SharedSize;
+        // The host does not tell how much memory its GPU has.
+        pSegment->Size = (SIZE_T)SharedSize;
+        pSegment->CommitLimit = pSegment->Size;
     }
     return STATUS_SUCCESS;
 }
@@ -642,6 +639,7 @@ static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER
                                                UINT Type,
                                                _In_ VioGpuAllocation *pAllocation,
                                                LONGLONG Address,
+                                               BOOLEAN NeedsNoWait = FALSE,
                                                ULONGLONG Size = 0,
                                                UINT PageCount = 0)
 {
@@ -673,6 +671,7 @@ static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_Inout_ DXGKARG_BUILDPAGINGBUFFER
     pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
     pRecord->Size = pCommand->Header.Size;
     pRecord->pCommands = pCommand;
+    pRecord->NeedsNoWait = NeedsNoWait;
     pArgs->pDmaBuffer = (UCHAR *)pCommand + CommandSize;
     pArgs->pDmaBufferPrivateData = pRecord + 1;
     pArgs->DmaBufferPrivateDataSize -= sizeof(*pRecord);
@@ -725,7 +724,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
     {
         case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->MapApertureSegment.hAllocation);
-            if (pAllocation != NULL)
+            if (pAllocation != NULL && pAllocation->IsSurface())
             {
                 LONGLONG Address = APERTURE_SEGMENT_ADDRESS +
                                    (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
@@ -734,7 +733,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             break;
         case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pBuildPagingBuffer->UnmapApertureSegment.hAllocation);
-            if (pAllocation != NULL)
+            if (pAllocation != NULL && pAllocation->IsSurface())
             {
                 IsWritten = AddMemoryCommand(pBuildPagingBuffer, VIOGPU_COMMAND_UNMAP, pAllocation, 0) != NULL;
             }
@@ -750,17 +749,21 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                       pNotify->Resident,
                       pNotify->PhysicalAddress.SegmentId,
                       pNotify->PhysicalAddress.SegmentOffset));
-            if (pAllocation != NULL && !pAllocation->IsSurface() && pAllocation->GetMemory()->IsByWindows)
+            if (pAllocation != NULL && pAllocation->GetMemory()->IsVisible)
             {
-                // The address counts the base of the segment, which the documentation says of other operations only.
-                LONGLONG Base = SHARED_SEGMENT_ADDRESS + (LONGLONG)pAdapter->GetHost3D()->GetOwnSize();
-                LONGLONG Place = (LONGLONG)pNotify->PhysicalAddress.SegmentOffset;
-                Place = Place >= Base ? Place - Base : Place;
-                BOOLEAN IsThere = pNotify->Resident && pNotify->PhysicalAddress.SegmentId == 3;
-                IsWritten = AddMemoryCommand(pBuildPagingBuffer,
-                                             VIOGPU_COMMAND_RESIDENCY,
-                                             pAllocation,
-                                             IsThere ? Place : -1) != NULL;
+                // From the start of the segment, which the documentation does not say. The address is for the screen.
+                BOOLEAN IsThere = pNotify->Resident && pNotify->PhysicalAddress.SegmentId == SHARED_SEGMENT;
+                LONGLONG Place = IsThere ? (LONGLONG)pNotify->PhysicalAddress.SegmentOffset : -1;
+                VIOGPU_MEMORY_COMMAND *pCommand = AddMemoryCommand(pBuildPagingBuffer,
+                                                                   VIOGPU_COMMAND_RESIDENCY,
+                                                                   pAllocation,
+                                                                   IsThere ? SHARED_SEGMENT_ADDRESS + Place : 0,
+                                                                   IsThere);
+                IsWritten = pCommand != NULL;
+                if (IsWritten)
+                {
+                    pCommand->Place = Place;
+                }
             }
             break;
         }
@@ -768,7 +771,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
         {
             CONST DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *pTransfer = &pBuildPagingBuffer->TransferVirtual;
             pAllocation = reinterpret_cast<VioGpuAllocation *>(pTransfer->hAllocation);
-            if (pAllocation == NULL || pAllocation->IsSurface() || !pAllocation->GetMemory()->IsByWindows)
+            if (pAllocation == NULL || !pAllocation->GetMemory()->IsVisible)
             {
                 // The host keeps the rest where it is.
                 break;
@@ -798,18 +801,24 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                                      VIOGPU_COMMAND_TRANSFER,
                                      pAllocation,
                                      (LONGLONG)(pTransfer->AllocationOffsetInBytes + Done),
+                                     pTransfer->TransferDirection == DXGK_MEMORY_TRANSFER_SYSTEM_TO_LOCAL,
                                      Size,
                                      (UINT)(Size >> PAGE_SHIFT));
                 IsWritten = pCommand != NULL;
                 if (IsWritten)
                 {
                     pCommand->ToGuest = pTransfer->TransferDirection == DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM;
-                    // The offset in the allocation is not for these addresses.
+                    // The offset in the allocation is not for these addresses. The place is in one piece.
                     D3DGPU_VIRTUAL_ADDRESS Guest = pCommand->ToGuest ? pTransfer->DestinationVirtualAddress
                                                                      : pTransfer->SourceVirtualAddress;
-                    if (!pAdapter->GetHost3D()->GetPagingSpace()->GetPages(Guest + Done,
-                                                                           pCommand->PageCount,
-                                                                           pCommand->Pages))
+                    D3DGPU_VIRTUAL_ADDRESS Host = pCommand->ToGuest ? pTransfer->SourceVirtualAddress
+                                                                    : pTransfer->DestinationVirtualAddress;
+                    VioGpuPagingSpace *pSpace = pAdapter->GetHost3D()->GetPagingSpace();
+                    PFN_NUMBER First = 0;
+                    BOOLEAN IsKnown = pSpace->GetPages(Host, SHARED_SEGMENT, 1, &First) &&
+                                      pSpace->GetPages(Guest + Done, 0, pCommand->PageCount, pCommand->Pages);
+                    pCommand->Place = ((LONGLONG)First << PAGE_SHIFT) - (LONGLONG)pTransfer->AllocationOffsetInBytes;
+                    if (!IsKnown)
                     {
                         // VioGpuHost3D::Transfer tells that the copy is not done.
                         pCommand->PageCount = 0;
@@ -1029,6 +1038,7 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
     pRecord->Magic = VIOGPU_DMA_RECORD_MAGIC;
     pRecord->Size = pCopy->Header.Size;
     pRecord->pCommands = pCopy;
+    pRecord->NeedsNoWait = FALSE;
 
     // Nothing in the buffer is an address to patch, but both surfaces have to be listed: Windows maps them for it. With
     // virtual addresses there is no list.

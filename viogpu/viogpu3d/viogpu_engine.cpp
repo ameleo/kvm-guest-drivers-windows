@@ -156,7 +156,15 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
             m_pAdapter->GetScreen()->ClearPages(pAllocation, FALSE);
             break;
         case VIOGPU_COMMAND_RESIDENCY:
-            m_pAdapter->GetHost3D()->MoveTo(pAllocation->GetMemory(), pCommand->Address);
+            m_pAdapter->GetHost3D()->MoveTo(pAllocation->GetMemory(), pCommand->Place);
+            if (pAllocation->IsForScreen() && pCommand->Place >= 0)
+            {
+                m_pAdapter->GetScreen()->SetPages(pAllocation, Address, NULL);
+            }
+            else if (pAllocation->IsForScreen())
+            {
+                m_pAdapter->GetScreen()->ClearPages(pAllocation, FALSE);
+            }
             break;
         case VIOGPU_COMMAND_TRANSFER:
             if (Dropped)
@@ -165,6 +173,7 @@ void VioGpuEngine::RunMemory(_Inout_ VIOGPU_MEMORY_COMMAND *pCommand, BOOLEAN Dr
                 break;
             }
             m_pAdapter->GetHost3D()->Transfer(pAllocation->GetMemory(),
+                                              pCommand->Place,
                                               (ULONGLONG)pCommand->Address,
                                               pCommand->Size,
                                               pCommand->ToGuest,
@@ -328,6 +337,7 @@ void VioGpuEngine::Submit(UINT Fence,
         for (UINT i = 0; i < Count && pRecords[i].Magic == VIOGPU_DMA_RECORD_MAGIC; i++)
         {
             pJob->Records[pJob->RecordCount++] = pRecords[i];
+            pJob->Waits = pJob->Waits || !pRecords[i].NeedsNoWait;
             pRecords[i].Magic = 0;
         }
     }
@@ -426,9 +436,9 @@ VioGpuEngine::JOB *VioGpuEngine::Take(void)
     if (!IsListEmpty(&m_Jobs))
     {
         pJob = CONTAINING_RECORD(m_Jobs.Flink, JOB, Entry);
-        if (pJob->RecordCount != 0 && !IsListEmpty(&m_Started))
+        if (pJob->Waits && !IsListEmpty(&m_Started))
         {
-            // It may copy what an earlier one makes.
+            // It may copy what an earlier one makes, or take away what it uses.
             pJob = NULL;
         }
         else

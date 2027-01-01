@@ -113,7 +113,7 @@ typedef struct _VIOGPU_ESCAPE
 // The version of all that this file says between viogpu3d and its user-mode drivers, in Flags.Contract. It changes when
 // a user-mode driver made for the one before would no longer work, and not for an addition that the other flags tell. A
 // user-mode driver refuses to work with a version it does not know, and says so. A driver that does not say has 0.
-#define VIOGPU_CONTRACT_VERSION 1
+#define VIOGPU_CONTRACT_VERSION 2
 typedef struct _VIOGPU_ADAPTERINFO
 {
     ULONGLONG IamVioGPU; // VIOGPU_IAM
@@ -173,15 +173,14 @@ C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 // virgl, is not supported: its room is kept.
 #define VIOGPU_RESOURCE_TYPE_BLOB      1
 // Memory that other devices, of this program or of others, may open. Windows gives them the private data as it was
-// written here, so they know what is in it. The processor does not see it (VIOGPU_RES_INFO).
+// written here, so they know what is in it. The processor does not see it, but for an image for the screen.
 #define VIOGPU_RESOURCE_TYPE_SHARED    3
 #define VIOGPU_BLOB_MEM_HOST3D         0x0002
+// The processor may look at the memory, which goes in the memory shared with the host. Windows itself shows it to the
+// program that made the allocation: make it resident (D3DKMTMakeResident), wait for that, then lock it (D3DKMTLock2).
+// Without the flag D3DKMTLock2 is refused.
 #define VIOGPU_BLOB_FLAG_USE_MAPPABLE  0x0001
 #define VIOGPU_BLOB_FLAG_USE_SHAREABLE 0x0002
-// Windows itself has the processor see the memory: make it resident (D3DKMTMakeResident), wait for that, then lock it
-// (D3DKMTLock2). The address stays good when Windows moves the memory, and when the adapter stops. VIOGPU_RES_INFO is
-// refused. Not in the contract yet: no user-mode driver uses it, and the room for it is small.
-#define VIOGPU_BLOB_FLAG_BY_WINDOWS    0x8000
 #pragma pack(1)
 typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
 {
@@ -203,6 +202,7 @@ typedef struct _VIOGPU_BLOB_INFO
 // The driver uses blob_id and create_ctx_id, and tells Windows width, height and format. With primary, not 0, the image
 // is for the screen: ScanoutInfo says how the host reads it, in one plane of 32-bit pixels, a row after the other, as
 // VIRTIO_GPU_CMD_SET_SCANOUT_BLOB has no word for any other layout. It is refused when that does not fit in the memory.
+// The driver adds VIOGPU_BLOB_FLAG_USE_MAPPABLE for the host, which has to be able to map the memory of blob_id.
 // The rest is for the one that opens it; no two drivers have to agree on it but those of the same protocol.
 typedef struct _VIOGPU_RESOURCE_SHARED_OPTIONS
 {
@@ -250,12 +250,9 @@ C_ASSERT(sizeof(VIOGPU_RESOURCE_SHARED_OPTIONS) == 192);
 C_ASSERT(FIELD_OFFSET(VIOGPU_CREATE_MEMORY, Size) == 196);
 C_ASSERT(sizeof(VIOGPU_CREATE_MEMORY) == 216);
 
-// What the host has for an allocation. VIOGPU_RES_INFO also shows it to the program, at UserVa, if it was made with
-// VIOGPU_BLOB_FLAG_USE_MAPPABLE; VIOGPU_RES_QUERY only tells. The same address is given each time until
-// VIOGPU_RES_RELEASE_WINDOW has undone every VIOGPU_RES_INFO, or the allocation is closed. D3DKMTLock2 is refused.
-#define VIOGPU_RES_INFO           0x100
-#define VIOGPU_RES_RELEASE_WINDOW 0x103
-#define VIOGPU_RES_QUERY          0x104
+// What the host has for an allocation. Those who made the layouts also have 0x100 and 0x103, which show the memory to
+// the program and undo that: not supported from version 2 of the contract (VIOGPU_BLOB_FLAG_USE_MAPPABLE).
+#define VIOGPU_RES_QUERY 0x104
 #pragma pack(1)
 typedef struct _VIOGPU_RES_INFO_REQ
 {
@@ -268,20 +265,11 @@ typedef struct _VIOGPU_RES_INFO_REQ
     ULONG BlobMem;
     ULONGLONG BlobId;
     ULONGLONG Size;
-    ULONGLONG UserVa;       // out: 0 with VIOGPU_RES_QUERY
+    ULONGLONG UserVa;       // out: 0
     ULONGLONG LookupCookie; // not used
 } VIOGPU_RES_INFO_REQ;
 #pragma pack()
 C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
-
-#pragma pack(1)
-typedef struct _VIOGPU_RES_RELEASE_REQ
-{
-    UINT ResHandle;
-    ULONGLONG LookupCookie; // not used
-} VIOGPU_RES_RELEASE_REQ;
-#pragma pack()
-C_ASSERT(sizeof(VIOGPU_RES_RELEASE_REQ) == 12);
 
 // The private data with which a user-mode driver of viogpu3d submits work (D3DKMTSubmitCommand), on a context with
 // virtual addresses. The commands are in there, and the command buffer is not read. The layouts are also those of Max

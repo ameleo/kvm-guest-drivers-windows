@@ -62,8 +62,8 @@ What they need to know about the kernel driver is in `shared/viogpum.h`. They ha
 
 The host needs a `-gl` device with `blob=on` and a shared memory window, such as `hostmem=4G`, and a virglrenderer
 with the protocol, which QEMU turns on with `drm_native_context=on` for vDRM. To keep the 3D programs through a
-sleep, put the device on a PCI Express port and add `x-pcie-pm-no-soft-reset=on`. Do not put the guest to sleep with
-a 3D program open yet: what it writes at that moment may be lost.
+sleep, put the device on a PCI Express port and add `x-pcie-pm-no-soft-reset=on`. Windows puts what the programs look
+at in the shared memory window: when it is too small, they become slow.
 
 ## Host settings
 

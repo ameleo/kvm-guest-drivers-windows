@@ -31,11 +31,9 @@
 #include "helper.h"
 
 // Where the virtual addresses of the process that Windows does its paging in lead. A copy names its two ends by such
-// addresses, and the page tables are all that tells the pages of the guest behind them
+// addresses, and the page tables are all that tells the pages of the guest and the place in a segment behind them
 // (DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL). Windows writes them as it builds, before the copy that needs them, and
 // maps something else there later: what a copy needs is read while it is built.
-//
-// Only what leads to the memory of the guest is kept.
 class VioGpuPagingSpace
 {
   public:
@@ -44,8 +42,9 @@ class VioGpuPagingSpace
 
     // Windows changes entries of the last level.
     void Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate);
-    // The numbers of the pages behind Count pages from this address. FALSE when one of them is not known.
-    BOOLEAN GetPages(D3DGPU_VIRTUAL_ADDRESS Address, UINT Count, _Out_writes_(Count) PFN_NUMBER *pPages);
+    // The numbers of the Count pages from this address, in the memory of the guest (segment 0), or in a segment, from
+    // its start. FALSE when one of them is not known to be there.
+    BOOLEAN GetPages(D3DGPU_VIRTUAL_ADDRESS Address, UINT Segment, UINT Count, _Out_writes_(Count) PFN_NUMBER *pPages);
 
   private:
     enum : UINT
@@ -58,8 +57,8 @@ class VioGpuPagingSpace
         LIST_ENTRY Entry;
         // The address of its first page, over the size of what it covers.
         ULONGLONG Number;
-        // 0 for none: no memory of the guest that Windows gives is there.
-        PFN_NUMBER Pages[TABLE_ENTRIES];
+        // As Windows gives them. Valid also means that there is memory behind (not DXGK_PTE::Zero).
+        DXGK_PTE Entries[TABLE_ENTRIES];
     };
     // Under the lock. NULL when there is none.
     TABLE *Find(ULONGLONG Number);

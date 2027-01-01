@@ -83,26 +83,12 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Epoch = 1;
     m_ContextIds.Init(1);
     m_PagingSpace.Init();
-    ExInitializeFastMutex(&m_PlacesLock);
-    m_pPlacesBuffer = NULL;
 }
 
 NTSTATUS VioGpuHost3D::Start(void)
 {
     PAGED_CODE();
     ReadCapabilities();
-    if (m_SharedSize != 0)
-    {
-        ULONG Pages = (ULONG)min(GetOwnSize() >> PAGE_SHIFT, (ULONGLONG)MAXLONG);
-        ULONG Size = ALIGN_UP_BY(Pages, 32) / 8;
-        m_pPlacesBuffer = (PULONG) new (NonPagedPoolNx) UCHAR[Size];
-        if (m_pPlacesBuffer == NULL)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        RtlInitializeBitMap(&m_Places, m_pPlacesBuffer, Pages);
-        RtlClearAllBits(&m_Places);
-    }
     return STATUS_SUCCESS;
 }
 
@@ -110,14 +96,6 @@ void VioGpuHost3D::Stop(void)
 {
     PAGED_CODE();
     m_PagingSpace.Clear();
-    if (m_pPlacesBuffer != NULL)
-    {
-        ULONG Taken = RtlNumberOfSetBits(&m_Places);
-        DbgPrint(Taken == 0 ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-                 ("3D: %s %lu pages of the shared memory still taken\n", __FUNCTION__, Taken));
-        delete[] reinterpret_cast<UCHAR *>(m_pPlacesBuffer);
-        m_pPlacesBuffer = NULL;
-    }
 }
 
 void VioGpuHost3D::ReadCapabilities(void)
@@ -314,7 +292,6 @@ NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                        (VIOGPU_CTX_INIT_REQ *)pData);
                 break;
             }
-        case VIOGPU_RES_INFO:
         case VIOGPU_RES_QUERY:
             {
                 if (Size < sizeof(VIOGPU_RES_INFO_REQ) || pEscape->hDevice == NULL)
@@ -322,20 +299,8 @@ NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     Status = STATUS_INVALID_PARAMETER;
                     break;
                 }
-                Status = QueryMemory(reinterpret_cast<VIOGPU3D_DEVICE *>(pEscape->hDevice),
-                                     (VIOGPU_RES_INFO_REQ *)pData,
-                                     pHeader->Type == VIOGPU_RES_INFO);
-                break;
-            }
-        case VIOGPU_RES_RELEASE_WINDOW:
-            {
-                if (Size < sizeof(VIOGPU_RES_RELEASE_REQ) || pEscape->hDevice == NULL)
-                {
-                    Status = STATUS_INVALID_PARAMETER;
-                    break;
-                }
-                Status = ReleaseWindow(reinterpret_cast<VIOGPU3D_DEVICE *>(pEscape->hDevice),
-                                       (CONST VIOGPU_RES_RELEASE_REQ *)pData);
+                Status = QueryMemory(reinterpret_cast<CONST VIOGPU3D_DEVICE *>(pEscape->hDevice),
+                                     (VIOGPU_RES_INFO_REQ *)pData);
                 break;
             }
         default:
@@ -520,7 +485,7 @@ void VioGpuHost3D::DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory)
     ExAcquireFastMutex(&pMemory->Lock);
     if (pMemory->ResourceId != 0)
     {
-        if (pMemory->IsByWindows)
+        if (pMemory->PlacedAt >= 0)
         {
             MoveToLocked(pMemory, -1);
         }
@@ -580,18 +545,13 @@ void VioGpuHost3D::ReleaseOpen(_In_ CONST DXGKARGCB_RELEASEHANDLEDATA *pRelease)
     }
 }
 
-NTSTATUS VioGpuHost3D::QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest, BOOLEAN Map)
+NTSTATUS VioGpuHost3D::QueryMemory(_In_ CONST VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest)
 {
     PAGED_CODE();
 
     DXGKARGCB_RELEASEHANDLEDATA Release;
     VIOGPU_OPEN_ALLOCATION *pOpen = AcquireOpen(pDevice, pRequest->ResHandle, &Release);
-    NTSTATUS Status = STATUS_INVALID_PARAMETER;
     if (pOpen != NULL)
-    {
-        Status = Map ? MapMemory(pOpen) : STATUS_SUCCESS;
-    }
-    if (NT_SUCCESS(Status))
     {
         CONST VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
         pRequest->Id = pMemory->ResourceId;
@@ -601,40 +561,27 @@ NTSTATUS VioGpuHost3D::QueryMemory(_In_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU
         pRequest->BlobMem = VIOGPU_BLOB_MEM_HOST3D;
         pRequest->BlobId = pMemory->BlobId;
         pRequest->Size = pMemory->Size;
-        pRequest->UserVa = Map ? (ULONGLONG)(ULONG_PTR)pOpen->UserAddress : 0;
-    }
-    ReleaseOpen(&Release);
-    return Status;
-}
-
-NTSTATUS VioGpuHost3D::ReleaseWindow(_In_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_RES_RELEASE_REQ *pRequest)
-{
-    PAGED_CODE();
-
-    DXGKARGCB_RELEASEHANDLEDATA Release;
-    VIOGPU_OPEN_ALLOCATION *pOpen = AcquireOpen(pDevice, pRequest->ResHandle, &Release);
-    if (pOpen != NULL)
-    {
-        UnmapMemory(pOpen, FALSE);
+        pRequest->UserVa = 0;
     }
     ReleaseOpen(&Release);
     return pOpen != NULL ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
-void VioGpuHost3D::MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset)
+void VioGpuHost3D::MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place)
 {
     PAGED_CODE();
     ExAcquireFastMutex(&pMemory->Lock);
-    MoveToLocked(pMemory, Offset);
+    MoveToLocked(pMemory, Place);
     ExReleaseFastMutex(&pMemory->Lock);
 }
 
-void VioGpuHost3D::MoveToLocked(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset)
+// The memory is nowhere when this fails, and what the programs see at its place is not memory.
+NTSTATUS VioGpuHost3D::MoveToLocked(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place)
 {
     PAGED_CODE();
 
     LONGLONG From = pMemory->PlacedAt;
-    LONGLONG To = Offset < 0 ? -1 : (LONGLONG)GetOwnSize() + Offset;
+    LONGLONG To = Place < 0 ? -1 : Place;
     BOOLEAN IsHere = pMemory->ResourceId != 0 && pMemory->Epoch == m_Epoch;
     NTSTATUS Out = STATUS_SUCCESS;
     NTSTATUS In = STATUS_SUCCESS;
@@ -663,6 +610,7 @@ void VioGpuHost3D::MoveToLocked(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Offset)
               Info & VIRTIO_GPU_MAP_CACHE_MASK,
               Out,
               In));
+    return In;
 }
 
 // As the host caches it: two kinds of caching for the same memory read stale data.
@@ -744,9 +692,10 @@ static NTSTATUS CopyPages(_Inout_updates_bytes_(Count *PAGE_SIZE) UCHAR *pHost,
     return STATUS_SUCCESS;
 }
 
-// Windows tells the eviction before the copy to the guest, and the place after the copy from it: the memory is then
-// nowhere, and the host shows it in the part of the driver for the time of the copy.
+// Windows tells the eviction before the copy to the guest, and the place after the copy from it: the memory is nowhere
+// in both, but the place is its own, and the host shows it there for the time of the copy.
 void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
+                            LONGLONG Place,
                             ULONGLONG Offset,
                             ULONGLONG Size,
                             BOOLEAN ToGuest,
@@ -759,20 +708,25 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
     LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
     NTSTATUS Status = PageCount != 0 && PageCount == Size >> PAGE_SHIFT ? STATUS_SUCCESS : STATUS_NOT_FOUND;
     ExAcquireFastMutex(&pMemory->Lock);
-    if (NT_SUCCESS(Status) && (Offset > pMemory->Size || Size > pMemory->Size - Offset || Size > MAXLONG))
+    if (NT_SUCCESS(Status) &&
+        (Offset > pMemory->Size || Size > pMemory->Size - Offset || Size > MAXLONG || Place < 0 ||
+         (ULONGLONG)Place > m_SharedSize || pMemory->Size > m_SharedSize - (ULONGLONG)Place))
     {
         Status = STATUS_INVALID_PARAMETER;
     }
-    BOOLEAN IsPlaced = pMemory->PlacedAt >= 0;
-    if (NT_SUCCESS(Status) && !IsPlaced)
+    else if (NT_SUCCESS(Status) && (pMemory->ResourceId == 0 || pMemory->Epoch != m_Epoch))
     {
-        Status = Place(pMemory);
+        Status = STATUS_DEVICE_NOT_READY;
+    }
+    LONGLONG Before = pMemory->PlacedAt;
+    if (NT_SUCCESS(Status) && Before != Place)
+    {
+        Status = MoveToLocked(pMemory, Place);
     }
     if (NT_SUCCESS(Status))
     {
         PHYSICAL_ADDRESS Address = m_SharedAddress;
-        Address.QuadPart += IsPlaced ? pMemory->PlacedAt : (LONGLONG)pMemory->FirstPage << PAGE_SHIFT;
-        Address.QuadPart += (LONGLONG)Offset;
+        Address.QuadPart += Place + (LONGLONG)Offset;
         ULONG Protect = PAGE_READWRITE;
         Protect |= pMemory->Cache == MmWriteCombined ? PAGE_WRITECOMBINE : 0;
         Protect |= pMemory->Cache == MmNonCached ? PAGE_NOCACHE : 0;
@@ -787,9 +741,9 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
             KeMemoryBarrier();
             MmUnmapIoSpace(pHost, (SIZE_T)Size);
         }
-        if (!IsPlaced)
+        if (Before != Place)
         {
-            Unplace(pMemory);
+            MoveToLocked(pMemory, Before);
         }
     }
     ExReleaseFastMutex(&pMemory->Lock);
@@ -804,211 +758,6 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
               pMemory->Cache,
               Status,
               (End.QuadPart - Begin.QuadPart) * 1000000 / Frequency.QuadPart));
-}
-
-// Under the lock of the memory. Takes a place in the shared memory and has the host show it there.
-NTSTATUS VioGpuHost3D::Place(_Inout_ VIOGPU_MEMORY *pMemory)
-{
-    PAGED_CODE();
-
-    if (m_pPlacesBuffer == NULL || pMemory->ResourceId == 0 || pMemory->Epoch != m_Epoch)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // No larger than the shared memory (CreateMemory), so the number of pages fits.
-    ULONG Pages = (ULONG)(pMemory->Size >> PAGE_SHIFT);
-    ExAcquireFastMutex(&m_PlacesLock);
-    ULONG First = RtlFindClearBitsAndSet(&m_Places, Pages, 0);
-    ExReleaseFastMutex(&m_PlacesLock);
-    if (First == MAXULONG)
-    {
-        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s no room for %lu pages\n", __FUNCTION__, Pages));
-        return STATUS_NO_MEMORY;
-    }
-
-    ULONG Info = 0;
-    NTSTATUS Status =
-        m_pAdapter->GetCommands()->ResourceMapBlob(pMemory->ResourceId, (ULONGLONG)First << PAGE_SHIFT, &Info);
-    DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-             ("3D: %s resource %u, %lu pages at page %lu, cache %lu, status 0x%X\n",
-              __FUNCTION__,
-              pMemory->ResourceId,
-              Pages,
-              First,
-              Info & VIRTIO_GPU_MAP_CACHE_MASK,
-              Status));
-    if (!NT_SUCCESS(Status))
-    {
-        // Without an answer the host may show it there yet: the place is lost until the adapter stops.
-        if (Status != STATUS_IO_TIMEOUT)
-        {
-            ExAcquireFastMutex(&m_PlacesLock);
-            RtlClearBits(&m_Places, First, Pages);
-            ExReleaseFastMutex(&m_PlacesLock);
-        }
-        return Status;
-    }
-    pMemory->FirstPage = First;
-    pMemory->Cache = CacheOf(Info);
-    return STATUS_SUCCESS;
-}
-
-// Under the lock of the memory, which no program sees any more. Its place is free once the host has answered, so that
-// nobody sees what is left of it.
-void VioGpuHost3D::Unplace(_Inout_ VIOGPU_MEMORY *pMemory)
-{
-    PAGED_CODE();
-
-    BOOLEAN Gone = pMemory->Epoch != m_Epoch;
-    NTSTATUS Status = Gone ? STATUS_SUCCESS : m_pAdapter->GetCommands()->ResourceUnmapBlob(pMemory->ResourceId);
-    // A reset of the device took it away as well.
-    if (NT_SUCCESS(Status) || pMemory->Epoch != m_Epoch)
-    {
-        ExAcquireFastMutex(&m_PlacesLock);
-        if (m_pPlacesBuffer != NULL)
-        {
-            RtlClearBits(&m_Places, pMemory->FirstPage, (ULONG)(pMemory->Size >> PAGE_SHIFT));
-        }
-        ExReleaseFastMutex(&m_PlacesLock);
-    }
-    DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-             ("3D: %s resource %u, page %lu, gone already %d, status 0x%X\n",
-              __FUNCTION__,
-              pMemory->ResourceId,
-              pMemory->FirstPage,
-              Gone,
-              Status));
-}
-
-NTSTATUS VioGpuHost3D::MapMemory(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
-{
-    PAGED_CODE();
-
-    VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
-    if (!(pMemory->Flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE) || pMemory->IsByWindows)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-    NTSTATUS Status = STATUS_SUCCESS;
-    ExAcquireFastMutex(&pMemory->Lock);
-    if (pOpen->UserAddress != NULL)
-    {
-        if (pOpen->pProcess == PsGetCurrentProcess())
-        {
-            pOpen->Users++;
-        }
-        else
-        {
-            Status = STATUS_INVALID_PARAMETER;
-        }
-        ExReleaseFastMutex(&pMemory->Lock);
-        return Status;
-    }
-
-    if (pMemory->WindowCount == 0)
-    {
-        Status = Place(pMemory);
-    }
-    if (NT_SUCCESS(Status))
-    {
-        // Pages of the device, not of the memory of the guest.
-        MM_PHYSICAL_ADDRESS_LIST Range;
-        Range.PhysicalAddress.QuadPart = m_SharedAddress.QuadPart + ((LONGLONG)pMemory->FirstPage << PAGE_SHIFT);
-        Range.NumberOfBytes = (SIZE_T)pMemory->Size;
-        PMDL pMdl = NULL;
-        PVOID UserAddress = NULL;
-        Status = MmAllocateMdlForIoSpace(&Range, 1, &pMdl);
-        if (NT_SUCCESS(Status))
-        {
-            __try
-            {
-                UserAddress =
-                    MmMapLockedPagesSpecifyCache(pMdl, UserMode, pMemory->Cache, NULL, FALSE, NormalPagePriority);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                UserAddress = NULL;
-            }
-            if (UserAddress == NULL)
-            {
-                IoFreeMdl(pMdl);
-                Status = STATUS_NO_MEMORY;
-            }
-        }
-        if (NT_SUCCESS(Status))
-        {
-            pOpen->UserAddress = UserAddress;
-            pOpen->pMdl = pMdl;
-            pOpen->pProcess = PsGetCurrentProcess();
-            ObReferenceObject(pOpen->pProcess);
-            pOpen->Users = 1;
-            pMemory->WindowCount++;
-        }
-        else if (pMemory->WindowCount == 0)
-        {
-            Unplace(pMemory);
-        }
-        DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-                 ("3D: %s resource %u at %p of process %p, status 0x%X\n",
-                  __FUNCTION__,
-                  pMemory->ResourceId,
-                  UserAddress,
-                  PsGetCurrentProcess(),
-                  Status));
-    }
-    ExReleaseFastMutex(&pMemory->Lock);
-    return Status;
-}
-
-BOOLEAN VioGpuHost3D::CloseWindow(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen)
-{
-    PAGED_CODE();
-
-    if (pOpen->UserAddress == NULL)
-    {
-        return FALSE;
-    }
-    // In the process that has the address, or it would be taken from another one. A process that has ended, other than
-    // the one that is ending here, has no addresses any more.
-    if (pOpen->pProcess == PsGetCurrentProcess())
-    {
-        MmUnmapLockedPages(pOpen->UserAddress, pOpen->pMdl);
-    }
-    else if (PsGetProcessExitStatus(pOpen->pProcess) == STATUS_PENDING)
-    {
-        KAPC_STATE State;
-        KeStackAttachProcess(pOpen->pProcess, &State);
-        MmUnmapLockedPages(pOpen->UserAddress, pOpen->pMdl);
-        KeUnstackDetachProcess(&State);
-    }
-    IoFreeMdl(pOpen->pMdl);
-    ObDereferenceObject(pOpen->pProcess);
-    pOpen->UserAddress = NULL;
-    pOpen->pMdl = NULL;
-    pOpen->pProcess = NULL;
-    pOpen->Users = 0;
-    return TRUE;
-}
-
-void VioGpuHost3D::UnmapMemory(_Inout_ VIOGPU_OPEN_ALLOCATION *pOpen, BOOLEAN All)
-{
-    PAGED_CODE();
-
-    VIOGPU_MEMORY *pMemory = pOpen->pAllocation->GetMemory();
-    ExAcquireFastMutex(&pMemory->Lock);
-    if (!All && pOpen->Users > 1)
-    {
-        pOpen->Users--;
-    }
-    else if (CloseWindow(pOpen))
-    {
-        pMemory->WindowCount--;
-        if (pMemory->WindowCount == 0)
-        {
-            Unplace(pMemory);
-        }
-    }
-    ExReleaseFastMutex(&pMemory->Lock);
 }
 
 #pragma code_seg(pop)

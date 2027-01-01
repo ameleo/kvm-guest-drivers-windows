@@ -85,8 +85,7 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
     for (UINT i = 0; i < pUpdate->NumPageTableEntries; i++)
     {
         CONST DXGK_PTE *pFrom = &pUpdate->pPageTableEntries[pUpdate->Flags.Repeat ? 0 : i];
-        // Segment 0 is the memory of the guest.
-        PFN_NUMBER Page = pFrom->Valid && !pFrom->Zero && pFrom->Segment == 0 ? (PFN_NUMBER)pFrom->PageAddress : 0;
+        BOOLEAN IsValid = pFrom->Valid && !pFrom->Zero;
         ULONGLONG Number = (pUpdate->FirstPteVirtualAddress >> PAGE_SHIFT) + i;
         if (pTable == NULL || pTable->Number != Number >> TABLE_BITS)
         {
@@ -94,7 +93,7 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
         }
         if (pTable == NULL)
         {
-            if (Page == 0)
+            if (!IsValid)
             {
                 continue;
             }
@@ -108,12 +107,15 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
             pTable->Number = Number >> TABLE_BITS;
             InsertHeadList(&m_Tables, &pTable->Entry);
         }
-        pTable->Pages[Number % TABLE_ENTRIES] = Page;
+        DXGK_PTE *pTo = &pTable->Entries[Number % TABLE_ENTRIES];
+        *pTo = *pFrom;
+        pTo->Valid = IsValid;
     }
     ExReleaseFastMutex(&m_Lock);
 }
 
 BOOLEAN VioGpuPagingSpace::GetPages(D3DGPU_VIRTUAL_ADDRESS Address,
+                                    UINT Segment,
                                     UINT Count,
                                     _Out_writes_(Count) PFN_NUMBER *pPages)
 {
@@ -129,8 +131,9 @@ BOOLEAN VioGpuPagingSpace::GetPages(D3DGPU_VIRTUAL_ADDRESS Address,
         {
             pTable = Find(Number >> TABLE_BITS);
         }
-        pPages[i] = pTable != NULL ? pTable->Pages[Number % TABLE_ENTRIES] : 0;
-        IsKnown = pPages[i] != 0;
+        CONST DXGK_PTE *pEntry = pTable != NULL ? &pTable->Entries[Number % TABLE_ENTRIES] : NULL;
+        IsKnown = pEntry != NULL && pEntry->Valid && pEntry->Segment == Segment;
+        pPages[i] = IsKnown ? (PFN_NUMBER)pEntry->PageAddress : 0;
     }
     ExReleaseFastMutex(&m_Lock);
     return IsKnown;

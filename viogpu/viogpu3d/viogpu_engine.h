@@ -46,7 +46,7 @@ enum VIOGPU_COMMAND_TYPE
     // What a paging buffer asks for, a VIOGPU_MEMORY_COMMAND each.
     VIOGPU_COMMAND_MAP = 2,       // the allocation has these pages, at Address of the aperture segment
     VIOGPU_COMMAND_UNMAP = 3,     // it has none any more
-    VIOGPU_COMMAND_RESIDENCY = 4, // it is at Address of the segment of Windows, or nowhere (-1)
+    VIOGPU_COMMAND_RESIDENCY = 4, // it is at Place of the shared memory, or nowhere (-1)
     VIOGPU_COMMAND_TRANSFER = 5,  // Size bytes at Address in it go to its pages, or come from them
 };
 
@@ -70,17 +70,18 @@ struct VIOGPU_COPY_COMMAND
     RECT Rects[ANYSIZE_ARRAY];
 };
 
-// Runs in its turn: what was submitted before has ended, and nothing after has started. It holds a reference on the
+// Runs in its turn: what Windows submitted before has ended, and nothing after has started. It holds a reference on the
 // allocation, and owns the MDL (VioGpuAllocation::DescribePages).
 struct VIOGPU_MEMORY_COMMAND
 {
     VIOGPU_COMMAND Header;
     VioGpuAllocation *pAllocation;
     LONGLONG Address;
+    LONGLONG Place;
     ULONGLONG Size;
     PMDL pOwnMdl;
     BOOLEAN ToGuest;
-    // For a copy, the numbers of the pages of the guest. Fewer than Size takes when they are not known.
+    // For a copy, the numbers of the pages of the guest. Fewer than Size takes when its two ends are not known.
     UINT PageCount;
     PFN_NUMBER Pages[ANYSIZE_ARRAY];
 };
@@ -97,13 +98,15 @@ struct VIOGPU_DMA_RECORD
     UINT Magic;
     UINT Size;
     VOID *pCommands;
+    // Runs while the host still runs what came before: what is given a place, and filled, is in use by nobody yet.
+    BOOLEAN NeedsNoWait;
 };
 
 // The engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each
 // has ended, in the same order. Those of the programs carry commands for the host, which runs them in the context of
 // their device: the thread gives them to the host as they come, and several may run at a time. Those of Windows copy
 // surfaces in the memory of the guest, and its paging buffers move memory: the thread does it itself, once all that
-// came before has ended.
+// came before has ended, but for what nobody uses yet (VIOGPU_DMA_RECORD::NeedsNoWait).
 //
 // The order of the ends is not documented. Each is told as the latest one (DXGKARGCB_NOTIFY_INTERRUPT_DATA), so none is
 // told before an earlier one.
@@ -153,6 +156,8 @@ class VioGpuEngine : public VioGpuComponent
         UINT EngineOrdinal;
         VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
+        // One of them needs what came before to have ended.
+        BOOLEAN Waits;
         // Reset came: nothing to report, and only what a paging buffer said of places to do.
         BOOLEAN Dropped;
         // Of a program that was told of an error: nothing to run or to report.

@@ -250,8 +250,7 @@ static BOOLEAN ReadMemoryRequest(_In_reads_bytes_opt_(Size) CONST VOID *pPrivate
     if (pRequest->Type == VIOGPU_RESOURCE_TYPE_BLOB)
     {
         IsKnown = pRequest->Blob.blob_mem == VIOGPU_BLOB_MEM_HOST3D &&
-                  (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE |
-                                                 VIOGPU_BLOB_FLAG_BY_WINDOWS)) == 0;
+                  (pRequest->Blob.blob_flags & ~(VIOGPU_BLOB_FLAG_USE_MAPPABLE | VIOGPU_BLOB_FLAG_USE_SHAREABLE)) == 0;
     }
     return IsKnown && pRequest->Size != 0 && BYTE_OFFSET(pRequest->Size) == 0 &&
            pRequest->CmdSize <= VIOGPU_CREATE_CMD_MAX &&
@@ -326,13 +325,10 @@ static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOG
     return TRUE;
 }
 
-// Windows counts the memory of the programs in the segment shared with the host, but where it puts it there means
-// nothing: the driver chooses the place of what is looked at (VioGpuHost3D::MapMemory). So a program may not lock it (no
-// CpuVisible), which would show it the memory of another.
-//
-// An image for the screen has to be where the processor can read it (D3DDDI_ALLOCATIONINFO2): it is in the aperture
-// segment, as the surfaces of Windows. Its address there only names it, and nobody uses the pages Windows gives it:
-// they are lost until Windows itself handles this memory.
+// What the processor may look at goes in segment 2, the memory shared with the host: the host shows it where Windows
+// puts it, and a program locks it. So does an image for the screen, which has to be where the processor can read it
+// (D3DDDI_ALLOCATIONINFO2), and which its address there names. The rest is in segment 3, where the place that Windows
+// gives means nothing: the host has its own.
 static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
 {
     PAGED_CODE();
@@ -354,18 +350,11 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     // The host has to let other contexts have what is shared.
     BOOLEAN IsShared = Request.Type == VIOGPU_RESOURCE_TYPE_SHARED;
     Memory.Flags = IsShared ? VIOGPU_BLOB_FLAG_USE_SHAREABLE : Request.Blob.blob_flags;
+    Memory.Flags |= IsShared && Request.Shared.primary != 0 ? VIOGPU_BLOB_FLAG_USE_MAPPABLE : 0;
+    Memory.IsVisible = (Memory.Flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE) != 0;
     Memory.BlobId = IsShared ? Request.Shared.blob_id : Request.Blob.blob_id;
     Memory.Size = Request.Size;
     Memory.PlacedAt = -1;
-    if (!IsShared && (Memory.Flags & VIOGPU_BLOB_FLAG_BY_WINDOWS))
-    {
-        Memory.Flags = (Memory.Flags & ~VIOGPU_BLOB_FLAG_BY_WINDOWS) | VIOGPU_BLOB_FLAG_USE_MAPPABLE;
-        Memory.IsByWindows = TRUE;
-        if (Memory.Size > SHARED_SIZE_OF_WINDOWS)
-        {
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
     if (IsShared && !ReadPicture(&Request, &Memory.Picture))
     {
         return STATUS_INVALID_PARAMETER;
@@ -381,32 +370,22 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     pInfo->Alignment = 0;
     pInfo->PitchAlignedSize = 0;
     pInfo->HintedBank.Value = 0;
-    // Segment 2 is bit 1 of a set. None to evict to: only an aperture segment may be named there.
+    // Segment 3 is bit 2 of a set. None to evict to: only an aperture segment may be named there.
     pInfo->PreferredSegment.Value = 0;
-    pInfo->PreferredSegment.SegmentId0 = 2;
-    pInfo->SupportedReadSegmentSet = 2;
-    pInfo->SupportedWriteSegmentSet = 2;
+    pInfo->PreferredSegment.SegmentId0 = 3;
+    pInfo->SupportedReadSegmentSet = 4;
+    pInfo->SupportedWriteSegmentSet = 4;
     pInfo->EvictionSegmentSet = 0;
     pInfo->PhysicalAdapterIndex = 0;
     pInfo->FlagsWddm2.Value = 0;
-    if (Memory.Picture.IsPrimary)
-    {
-        pInfo->PreferredSegment.SegmentId0 = 1;
-        pInfo->SupportedReadSegmentSet = 1;
-        pInfo->SupportedWriteSegmentSet = 1;
-        pInfo->EvictionSegmentSet = 1;
-        // So that Windows maps it in the segment, and it has an address.
-        pInfo->FlagsWddm2.CpuVisible = TRUE;
-        pInfo->FlagsWddm2.AccessedPhysically = TRUE;
-    }
-    if (Memory.IsByWindows)
+    if (Memory.IsVisible)
     {
         // In one piece (AccessedPhysically), at a place that DXGK_OPERATION_NOTIFY_RESIDENCY tells. Evicted to the
         // memory of the guest, with a copy whose page tables tell the pages that take the content (VioGpuPagingSpace).
         pInfo->EvictionSegmentSet = 1;
-        pInfo->PreferredSegment.SegmentId0 = 3;
-        pInfo->SupportedReadSegmentSet = 4;
-        pInfo->SupportedWriteSegmentSet = 4;
+        pInfo->PreferredSegment.SegmentId0 = 2;
+        pInfo->SupportedReadSegmentSet = 2;
+        pInfo->SupportedWriteSegmentSet = 2;
         pInfo->FlagsWddm2.CpuVisible = TRUE;
         pInfo->FlagsWddm2.AccessedPhysically = TRUE;
         pInfo->FlagsWddm2.ExplicitResidencyNotification = TRUE;
@@ -423,7 +402,7 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
               Memory.BlobId,
               Memory.Picture.Width,
               Memory.Picture.Height,
-              Memory.Picture.IsPrimary ? " for the screen" : Memory.IsByWindows ? " by Windows" : ""));
+              Memory.Picture.IsPrimary ? " for the screen" : ""));
     return STATUS_SUCCESS;
 }
 
@@ -667,14 +646,6 @@ static void CloseOpened(_In_ VIOGPU_OPEN_ALLOCATION *pOpen)
     PAGED_CODE();
 
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pOpen->pDevice->hAdapter)->GetAdapter();
-    if (pAdapter != NULL)
-    {
-        pAdapter->GetHost3D()->UnmapMemory(pOpen, TRUE);
-    }
-    else
-    {
-        VioGpuHost3D::CloseWindow(pOpen);
-    }
     if (!pOpen->pAllocation->IsSurface())
     {
         Detach(pAdapter, pOpen);
@@ -722,10 +693,6 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
         pOpen->pDevice = pDevice;
         InitializeListHead(&pOpen->Entry);
         pOpen->IsAttached = FALSE;
-        pOpen->UserAddress = NULL;
-        pOpen->pMdl = NULL;
-        pOpen->pProcess = NULL;
-        pOpen->Users = 0;
         if (!pOpen->pAllocation->IsSurface())
         {
             Status = OpenMemory(pOpenAllocation->Flags.Create, pInfo, pOpen);
