@@ -959,10 +959,15 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
         return pFlipped != NULL && pFlipped->IsForScreen() ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
     }
 
+    VioGpuAllocation *pSource = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
+    VioGpuAllocation *pDestination = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_DESTINATION_INDEX);
     CONST RECT *pSrc = &pPresent->SrcRect;
     CONST RECT *pDst = &pPresent->DstRect;
     DXGK_PRESENTFLAGS Blt = {};
     Blt.Blt = 1;
+    // Windows goes by the format that the program gave its own image. The one to copy has the colors of the screen
+    // already (VIOGPU_SHARED_TO_COPY).
+    Blt.LinearToSrgb = pPresent->Flags.LinearToSrgb && pSource != NULL && !pSource->IsSurface();
     if (pPresent->Flags.Value != Blt.Value || pSrc->right - pSrc->left != pDst->right - pDst->left ||
         pSrc->bottom - pSrc->top != pDst->bottom - pDst->top)
     {
@@ -981,8 +986,6 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    VioGpuAllocation *pSource = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_SOURCE_INDEX);
-    VioGpuAllocation *pDestination = GetPresentAllocation(pContext, pPresent, DXGK_PRESENT_DESTINATION_INDEX);
     PIXELS From;
     PIXELS To;
     if (pSource == NULL || pDestination == NULL || pSource == pDestination || !pDestination->IsSurface() ||

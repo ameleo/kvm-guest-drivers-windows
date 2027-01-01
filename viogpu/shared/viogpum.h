@@ -206,8 +206,8 @@ typedef struct _VIOGPU_BLOB_INFO
 //
 // With VIOGPU_SHARED_TO_COPY in primary, the image is not for the screen, but is described and placed in the same way:
 // it may be the source of a present that copies (D3DKMTPresent with Blt). The processor does the copy, which is slow
-// unless the host has the image in system memory, and changes no color: what Windows copies to is B8G8R8X8. The image
-// has to be resident, as for a submission.
+// unless the host has the image in system memory, and changes no color: what Windows copies to is B8G8R8X8, and the
+// image has the colors of the screen, sRGB. The image has to be resident, as for a submission.
 #define VIOGPU_SHARED_FOR_SCREEN 1
 #define VIOGPU_SHARED_TO_COPY    2
 // The rest is for the one that opens it; no two drivers have to agree on it but those of the same protocol.

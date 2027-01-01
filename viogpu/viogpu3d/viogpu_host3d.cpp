@@ -36,9 +36,6 @@
 #include "baseobj.h"
 #include "viogpu_allocation.h"
 #include "viogpu_host3d.h"
-#if defined(_M_AMD64)
-#include <smmintrin.h>
-#endif
 
 #if !DBG
 #include "viogpu_host3d.tmh"
@@ -634,32 +631,16 @@ static ULONG ProtectOf(MEMORY_CACHING_TYPE Cache, ULONG Access)
     return Access | (Cache == MmWriteCombined ? PAGE_WRITECOMBINE : Cache == MmNonCached ? PAGE_NOCACHE : 0);
 }
 
-// Reads memory that the processor does not cache: a line at a time, where a plain copy asks the device for each word.
+// Reads memory that the processor does not cache. Of the ways measured on the memory of a graphics card, the fastest:
+// twice as fast as streaming loads (MOVNTDQA), which slow down further with several threads.
 static void CopyFromDevice(_Out_writes_bytes_(Size) VOID *pTo, _In_reads_bytes_(Size) CONST VOID *pFrom, SIZE_T Size)
 {
     PAGED_CODE();
 #if defined(_M_AMD64)
-    if (((ULONG_PTR)pFrom | (ULONG_PTR)pTo | Size) % 64 == 0 &&
-        ExIsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE))
-    {
-        __m128i *pSource = (__m128i *)pFrom;
-        __m128i *pTarget = (__m128i *)pTo;
-        _mm_mfence();
-        for (SIZE_T i = 0; i < Size / sizeof(__m128i); i += 4)
-        {
-            __m128i Line0 = _mm_stream_load_si128(pSource + i);
-            __m128i Line1 = _mm_stream_load_si128(pSource + i + 1);
-            __m128i Line2 = _mm_stream_load_si128(pSource + i + 2);
-            __m128i Line3 = _mm_stream_load_si128(pSource + i + 3);
-            _mm_store_si128(pTarget + i, Line0);
-            _mm_store_si128(pTarget + i + 1, Line1);
-            _mm_store_si128(pTarget + i + 2, Line2);
-            _mm_store_si128(pTarget + i + 3, Line3);
-        }
-        return;
-    }
-#endif
+    __movsb((PUCHAR)pTo, (CONST UCHAR *)pFrom, Size);
+#else
     RtlCopyMemory(pTo, pFrom, Size);
+#endif
 }
 
 // Copies between the memory of the host, mapped at pHost, and pages of the guest. Windows holds the pages until the
