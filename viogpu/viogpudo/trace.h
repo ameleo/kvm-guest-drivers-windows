@@ -40,7 +40,7 @@
     void DebugPrintFuncKdPrint(const char *format, ...);
 #define DbgExpandArguments(...) __VA_ARGS__
 #define DbgPrint(Level, MSG) \
-    if (Level <= nDebugLevel) VirtioDebugPrintProc(DbgExpandArguments MSG);
+    if ((Level) <= nDebugLevel) VirtioDebugPrintProc(DbgExpandArguments MSG);
 #define VioGpuDbgBreak()\
     if (KD_DEBUGGER_ENABLED && !KD_DEBUGGER_NOT_PRESENT && bBreakAlways) DbgBreakPoint();
 
