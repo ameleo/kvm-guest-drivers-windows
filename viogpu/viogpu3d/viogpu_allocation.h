@@ -84,6 +84,8 @@ class VioGpuAllocation
   public:
     VioGpuAllocation(_In_ CONST VIOGPU_SURFACE *pSurface) : m_Surface(*pSurface)
     {
+        InitializeListHead(&m_Entry);
+        ExInitializeFastMutex(&m_MapLock);
         m_Address.QuadPart = 0;
         m_pMdl = NULL;
         m_Held = 0;
@@ -94,6 +96,8 @@ class VioGpuAllocation
     }
     VioGpuAllocation(_In_ CONST VIOGPU_MEMORY *pMemory) : m_Memory(*pMemory)
     {
+        InitializeListHead(&m_Entry);
+        ExInitializeFastMutex(&m_MapLock);
         m_Address.QuadPart = 0;
         m_pMdl = NULL;
         m_Held = 0;
@@ -151,6 +155,9 @@ class VioGpuAllocation
         return m_Held != 0;
     }
 
+    // Its place in the list of VioGpuScreen, on its own while it has no pages.
+    LIST_ENTRY m_Entry;
+
   private:
     BOOLEAN m_IsSurface;
     VIOGPU_SURFACE m_Surface;
@@ -158,6 +165,8 @@ class VioGpuAllocation
     PHYSICAL_ADDRESS m_Address;
     // Our own description of its pages: how long the one of Windows lasts is not documented.
     PMDL m_pMdl;
+    // Held to map it: the engine and the screen may both need it for the first time.
+    FAST_MUTEX m_MapLock;
     volatile LONG m_Held;
 };
 

@@ -2687,8 +2687,9 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
 #if defined(VIOGPU3D)
     m_Engine.Init(this);
     m_Host3D.Init(this);
+    m_Screen.Init(this);
     VioGpuComponent *Components[] =
-        {&m_Engine, &m_Host3D, &m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
+        {&m_Engine, &m_Host3D, &m_Controller, &m_Screen, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
 #else
     VioGpuComponent *Components[] = {&m_Controller, &m_Cursor, &m_VSync, &m_HelperChannel, &m_HostDisplays};
 #endif

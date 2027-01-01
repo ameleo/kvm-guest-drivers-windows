@@ -91,7 +91,11 @@ PVOID VioGpuAllocation::Map(void)
 {
     PAGED_CODE();
     // The pages keep the cache type they have.
-    return m_pMdl != NULL ? MmGetSystemAddressForMdlSafe(m_pMdl, NormalPagePriority | MdlMappingNoExecute) : NULL;
+    ExAcquireFastMutex(&m_MapLock);
+    PVOID pMapped =
+        m_pMdl != NULL ? MmGetSystemAddressForMdlSafe(m_pMdl, NormalPagePriority | MdlMappingNoExecute) : NULL;
+    ExReleaseFastMutex(&m_MapLock);
+    return pMapped;
 }
 
 static BOOLEAN IsFormatSupported(D3DDDIFORMAT Format)
@@ -390,6 +394,10 @@ NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter,
         if (!pAllocation->IsSurface() && pAdapter != NULL)
         {
             pAdapter->GetHost3D()->DestroyMemory(pAllocation->GetMemory());
+        }
+        else if (pAdapter != NULL)
+        {
+            pAdapter->GetScreen()->ClearPages(pAllocation);
         }
         delete pAllocation;
     }

@@ -74,6 +74,7 @@ static DXGKDDI_PREEMPTCOMMAND VioGpu3DPreemptCommand;
 static DXGKDDI_QUERYCURRENTFENCE VioGpu3DQueryCurrentFence;
 static DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3DSetVidPnSourceAddress;
 static DXGKDDI_COMMITVIDPN VioGpu3DCommitVidPn;
+static DXGKDDI_SETVIDPNSOURCEVISIBILITY VioGpu3DSetVidPnSourceVisibility;
 static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
 static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
@@ -122,7 +123,6 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiIsSupportedVidPn = VioGpuDodIsSupportedVidPn;
     InitialData.DxgkDdiRecommendFunctionalVidPn = VioGpuDodRecommendFunctionalVidPn;
     InitialData.DxgkDdiEnumVidPnCofuncModality = VioGpuDodEnumVidPnCofuncModality;
-    InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpuDodSetVidPnSourceVisibility;
     InitialData.DxgkDdiUpdateActiveVidPnPresentPath = VioGpuDodUpdateActiveVidPnPresentPath;
     InitialData.DxgkDdiRecommendMonitorModes = VioGpuDodRecommendMonitorModes;
     InitialData.DxgkDdiQueryVidPnHWCapability = VioGpuDodQueryVidPnHWCapability;
@@ -165,6 +165,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiQueryCurrentFence = VioGpu3DQueryCurrentFence;
     InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
     InitialData.DxgkDdiCommitVidPn = VioGpu3DCommitVidPn;
+    InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpu3DSetVidPnSourceVisibility;
     InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
     InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
@@ -605,7 +606,7 @@ static NTSTATUS APIENTRY VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE, _In_ C
 
 // Any error but the two it names is a bugcheck. The host does not read the pages of the segment yet, so there is
 // nowhere to map them: a surface keeps them, for the engine. To be written with the first thing that reads them.
-static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
+static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                                                    _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer)
 {
     PAGED_CODE();
@@ -649,19 +650,25 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE,
         DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p is in use\n", __FUNCTION__, pAllocation));
         return STATUS_GRAPHICS_ALLOCATION_BUSY;
     }
-    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT)
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL)
+    {
+        pAllocation->ClearPages();
+    }
+    else if (pBuildPagingBuffer->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT)
     {
         PHYSICAL_ADDRESS Address;
         Address.QuadPart = APERTURE_SEGMENT_ADDRESS +
                            (LONGLONG)pBuildPagingBuffer->MapApertureSegment.OffsetInPages * PAGE_SIZE;
-        pAllocation->SetPages(Address,
-                              pBuildPagingBuffer->MapApertureSegment.pMdl,
-                              pBuildPagingBuffer->MapApertureSegment.MdlOffset,
-                              pBuildPagingBuffer->MapApertureSegment.NumberOfPages);
+        pAdapter->GetScreen()->SetPages(pAllocation,
+                                        Address,
+                                        pBuildPagingBuffer->MapApertureSegment.pMdl,
+                                        pBuildPagingBuffer->MapApertureSegment.MdlOffset,
+                                        pBuildPagingBuffer->MapApertureSegment.NumberOfPages);
     }
     else
     {
-        pAllocation->ClearPages();
+        pAdapter->GetScreen()->ClearPages(pAllocation);
     }
     return STATUS_SUCCESS;
 }
@@ -688,9 +695,36 @@ static NTSTATUS APIENTRY VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter,
         if (Address.QuadPart != 0)
         {
             pAdapter->GetVSync()->SetSourceAddress(pCommitVidPn->AffectedVidPnSourceId, Address);
+            pAdapter->GetScreen()->SetSourceAddress(pCommitVidPn->AffectedVidPnSourceId, Address);
         }
     }
-    return VioGpuDodCommitVidPn(hAdapter, pCommitVidPn);
+    NTSTATUS Status = VioGpuDodCommitVidPn(hAdapter, pCommitVidPn);
+    if (pAdapter != NULL)
+    {
+        // The frame buffers the commit made are black.
+        pAdapter->GetScreen()->Refresh(pCommitVidPn->AffectedVidPnSourceId);
+    }
+    return Status;
+}
+
+// A hidden source is blacked out on the host. Windows does not draw again what is in the primary when it shows it.
+static NTSTATUS APIENTRY
+VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
+                                 _In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *pSetVidPnSourceVisibility)
+{
+    PAGED_CODE();
+    NTSTATUS Status = VioGpuDodSetVidPnSourceVisibility(hAdapter, pSetVidPnSourceVisibility);
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s source %u, visible %d\n",
+              __FUNCTION__,
+              pSetVidPnSourceVisibility->VidPnSourceId,
+              pSetVidPnSourceVisibility->Visible));
+    if (pAdapter != NULL && pSetVidPnSourceVisibility->Visible)
+    {
+        pAdapter->GetScreen()->Refresh(pSetVidPnSourceVisibility->VidPnSourceId);
+    }
+    return Status;
 }
 
 // No user-mode driver comes with this one, so no command buffer is known.
@@ -1016,6 +1050,8 @@ static NTSTATUS APIENTRY VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapte
     {
         pAdapter->GetVSync()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
                                                pSetVidPnSourceAddress->PrimaryAddress);
+        pAdapter->GetScreen()->SetSourceAddress(pSetVidPnSourceAddress->VidPnSourceId,
+                                                pSetVidPnSourceAddress->PrimaryAddress);
     }
     return STATUS_SUCCESS;
 }

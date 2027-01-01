@@ -254,6 +254,7 @@
     <ClInclude Include="viogpu_allocation.h" />
     <ClInclude Include="viogpu_engine.h" />
     <ClInclude Include="viogpu_host3d.h" />
+    <ClInclude Include="viogpu_screen.h" />
     <ClInclude Include="..\viogpudo\driver.h" />
     <ClInclude Include="..\viogpudo\trace.h" />
     <ClInclude Include="..\viogpudo\viogpudo.h" />
@@ -269,6 +270,7 @@
     <ClCompile Include="viogpu_allocation.cpp" />
     <ClCompile Include="viogpu_engine.cpp" />
     <ClCompile Include="viogpu_host3d.cpp" />
+    <ClCompile Include="viogpu_screen.cpp" />
     <ClCompile Include="..\viogpudo\driver.cpp" />
     <ClCompile Include="..\viogpudo\viogpudo.cpp" />
     <ClCompile Include="..\viogpudo\viogpu_hostdisplays.cpp" />

@@ -165,7 +165,7 @@ class VioGpuEngine : public VioGpuComponent
     // Forgets what was started, when Reset ran.
     void DropStarted(void);
     static void HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status);
-    static void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
+    void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
     // Marks the surfaces of a job as in use, or no longer.
     static void Hold(_In_ CONST JOB *pJob, BOOLEAN Held);
     void Notify(_In_ CONST JOB *pJob);

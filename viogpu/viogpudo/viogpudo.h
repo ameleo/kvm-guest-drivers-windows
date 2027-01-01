@@ -43,6 +43,7 @@
 #if defined(VIOGPU3D)
 #include "viogpu_engine.h"
 #include "viogpu_host3d.h"
+#include "viogpu_screen.h"
 #endif
 
 #pragma pack(push)
@@ -104,6 +105,10 @@ class VioGpuAdapter : IVioGpuPCI
     VioGpuHost3D *GetHost3D(void)
     {
         return &m_Host3D;
+    }
+    VioGpuScreen *GetScreen(void)
+    {
+        return &m_Screen;
     }
     UINT GetNumCapsets(void) const
     {
@@ -262,6 +267,7 @@ class VioGpuAdapter : IVioGpuPCI
 #if defined(VIOGPU3D)
     VioGpuEngine m_Engine;
     VioGpuHost3D m_Host3D;
+    VioGpuScreen m_Screen;
 #endif
     VioGpuHelperChannel m_HelperChannel;
     VioGpuHostDisplays m_HostDisplays;

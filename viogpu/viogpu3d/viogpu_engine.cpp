@@ -170,6 +170,7 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
     SIZE_T SourcePitch = pCopy->pSource->GetSurface()->Pitch;
     SIZE_T DestinationPitch = pCopy->pDestination->GetSurface()->Pitch;
     ULONGLONG Bytes = 0;
+    RECT All = {MAXLONG, MAXLONG, 0, 0};
     for (UINT i = 0; i < pCopy->RectCount; i++)
     {
         CONST RECT *pRect = &pCopy->Rects[i];
@@ -178,6 +179,10 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
                              (SIZE_T)(pRect->left + pCopy->OffsetX) * SURFACE_BYTES_PER_PIXEL;
         UCHAR *pTo = pDestination + (SIZE_T)pRect->top * DestinationPitch +
                      (SIZE_T)pRect->left * SURFACE_BYTES_PER_PIXEL;
+        All.left = min(All.left, pRect->left);
+        All.top = min(All.top, pRect->top);
+        All.right = max(All.right, pRect->right);
+        All.bottom = max(All.bottom, pRect->bottom);
         for (LONG y = pRect->top; y < pRect->bottom; y++)
         {
             RtlCopyMemory(pTo, pFrom, Width);
@@ -187,6 +192,10 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
         }
     }
     LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
+    if (pCopy->RectCount != 0)
+    {
+        m_pAdapter->GetScreen()->Changed(pCopy->pDestination->GetAddress(), &All);
+    }
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s %u rectangles, %I64u bytes, %I64d us\n",
               __FUNCTION__,
