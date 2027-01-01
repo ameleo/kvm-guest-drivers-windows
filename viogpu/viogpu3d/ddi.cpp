@@ -50,6 +50,7 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 // learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-<the type below, in lower case>
 
 static DXGKDDI_QUERYADAPTERINFO VioGpu3DQueryAdapterInfo;
+static DXGKDDI_ESCAPE VioGpu3DEscape;
 static DXGKDDI_CREATEDEVICE VioGpu3DCreateDevice;
 static DXGKDDI_DESTROYDEVICE VioGpu3DDestroyDevice;
 static DXGKDDI_CREATECONTEXT VioGpu3DCreateContext;
@@ -110,7 +111,6 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiUnload = VioGpuDodUnload;
     InitialData.DxgkDdiSetPointerPosition = VioGpuDodSetPointerPosition;
     InitialData.DxgkDdiSetPointerShape = VioGpuDodSetPointerShape;
-    InitialData.DxgkDdiEscape = VioGpuDodEscape;
     InitialData.DxgkDdiIsSupportedVidPn = VioGpuDodIsSupportedVidPn;
     InitialData.DxgkDdiRecommendFunctionalVidPn = VioGpuDodRecommendFunctionalVidPn;
     InitialData.DxgkDdiEnumVidPnCofuncModality = VioGpuDodEnumVidPnCofuncModality;
@@ -126,6 +126,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 
     // The functions of this file.
     InitialData.DxgkDdiQueryAdapterInfo = VioGpu3DQueryAdapterInfo;
+    InitialData.DxgkDdiEscape = VioGpu3DEscape;
     InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
     InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
     InitialData.DxgkDdiCreateContext = VioGpu3DCreateContext;
@@ -295,17 +296,14 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
     return Status;
 }
 
-// A device and a context hold nothing yet, but Windows needs a handle for each.
-static HANDLE CreateObject(HANDLE hParent)
+// The user-mode drivers' escapes, then those of the helpers, which viogpudo answers.
+static NTSTATUS APIENTRY VioGpu3DEscape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_ESCAPE *pEscape)
 {
     PAGED_CODE();
 
-    VIOGPU3D_OBJECT *pObject = new (NonPagedPoolNx) VIOGPU3D_OBJECT;
-    if (pObject != NULL)
-    {
-        pObject->hParent = hParent;
-    }
-    return pObject;
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    NTSTATUS Status = pAdapter != NULL ? pAdapter->GetHost3D()->Escape(pEscape) : STATUS_NOT_SUPPORTED;
+    return Status == STATUS_NOT_SUPPORTED ? VioGpuDodEscape(hAdapter, pEscape) : Status;
 }
 
 static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *pCreateDevice)
@@ -313,20 +311,32 @@ static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout
     PAGED_CODE();
     TRACE_CALL();
 
-    HANDLE hObject = CreateObject(hAdapter);
-    if (hObject == NULL)
+    VIOGPU3D_DEVICE *pDevice = new (NonPagedPoolNx) VIOGPU3D_DEVICE;
+    if (pDevice == NULL)
     {
         return STATUS_NO_MEMORY;
     }
-    pCreateDevice->hDevice = hObject;
+    pDevice->hAdapter = hAdapter;
+    ExInitializeFastMutex(&pDevice->Lock);
+    pDevice->ContextId = 0;
+    pDevice->Epoch = 0;
+    pCreateDevice->hDevice = pDevice;
     return STATUS_SUCCESS;
 }
 
+// Also when the program ends without closing it.
 static NTSTATUS APIENTRY VioGpu3DDestroyDevice(_In_ CONST HANDLE hDevice)
 {
     PAGED_CODE();
     TRACE_CALL();
-    delete reinterpret_cast<VIOGPU3D_OBJECT *>(hDevice);
+
+    VIOGPU3D_DEVICE *pDevice = reinterpret_cast<VIOGPU3D_DEVICE *>(hDevice);
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(pDevice->hAdapter)->GetAdapter();
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetHost3D()->DestroyContext(pDevice);
+    }
+    delete pDevice;
     return STATUS_SUCCESS;
 }
 
@@ -336,12 +346,13 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s node %u, flags 0x%X\n", __FUNCTION__, pCreateContext->NodeOrdinal, pCreateContext->Flags.Value));
 
-    HANDLE hObject = CreateObject(hDevice);
-    if (hObject == NULL)
+    VIOGPU3D_CONTEXT *pContext = new (NonPagedPoolNx) VIOGPU3D_CONTEXT;
+    if (pContext == NULL)
     {
         return STATUS_NO_MEMORY;
     }
-    pCreateContext->hContext = hObject;
+    pContext->hDevice = hDevice;
+    pCreateContext->hContext = pContext;
     // The buffers Windows makes for the context. DxgkDdiPresent goes on in another one when a page is not enough.
     pCreateContext->ContextInfo.DmaBufferSize = PAGE_SIZE;
     pCreateContext->ContextInfo.DmaBufferSegmentSet = 0;
@@ -355,7 +366,7 @@ static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
 {
     PAGED_CODE();
     TRACE_CALL();
-    delete reinterpret_cast<VIOGPU3D_OBJECT *>(hContext);
+    delete reinterpret_cast<VIOGPU3D_CONTEXT *>(hContext);
     return STATUS_SUCCESS;
 }
 

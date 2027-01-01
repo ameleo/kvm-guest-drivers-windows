@@ -311,7 +311,7 @@ NTSTATUS APIENTRY VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST D
     PAGED_CODE();
 
     PDXGKRNL_INTERFACE pDxgkInterface =
-        reinterpret_cast<VioGpuDod *>(reinterpret_cast<VIOGPU3D_OBJECT *>(hDevice)->hParent)->GetDxgkInterface();
+        reinterpret_cast<VioGpuDod *>(reinterpret_cast<VIOGPU3D_DEVICE *>(hDevice)->hAdapter)->GetDxgkInterface();
 
     NTSTATUS Status = STATUS_SUCCESS;
     UINT Opened = 0;

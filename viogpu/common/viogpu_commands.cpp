@@ -157,6 +157,68 @@ NTSTATUS VioGpuCommands::GetCapsetInfo(UINT index, PGPU_RESP_CAPSET_INFO info)
     return SendAndWait(m_pCtrl, vbuf, 0, info, sizeof(*info));
 }
 
+// Reads what the host says of one of its protocols, which means something to the user-mode driver of the protocol only.
+// size is that of capset, the header of the answer included.
+NTSTATUS VioGpuCommands::GetCapset(UINT id, UINT version, PGPU_RESP_CAPSET capset, ULONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_GET_CAPSET cmd =
+        (PGPU_CMD_GET_CAPSET)AllocCmdResp(&vbuf, sizeof(*cmd), (int)size, VIRTIO_GPU_RESP_OK_CAPSET);
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_GET_CAPSET;
+    cmd->capset_id = id;
+    cmd->capset_version = version;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, capset, size);
+}
+
+// Makes a context that speaks the protocol capset_id. The name is for the host's logs.
+NTSTATUS VioGpuCommands::CtxCreate(UINT ctx_id, UINT capset_id, _In_reads_(length) CONST UCHAR *name, ULONG length)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_CREATE cmd = (PGPU_CMD_CTX_CREATE)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_CTX_CREATE;
+    cmd->hdr.ctx_id = ctx_id;
+    cmd->context_init = capset_id;
+    cmd->nlen = min(length, (ULONG)sizeof(cmd->debug_name));
+    RtlCopyMemory(cmd->debug_name, name, cmd->nlen);
+
+    return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
+NTSTATUS VioGpuCommands::CtxDestroy(UINT ctx_id)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_DESTROY cmd = (PGPU_CMD_CTX_DESTROY)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_CTX_DESTROY;
+    cmd->hdr.ctx_id = ctx_id;
+
+    return Send(m_pCtrl, vbuf);
+}
+
 // Copies the EDID an answer to GET_EDID carries, which starts at its first byte, as many bytes as the host says it
 // returned and at most size. The rest of edid is cleared.
 BOOLEAN VioGpuCommands::CopyEdid(PGPU_RESP_EDID resp, PBYTE edid, ULONG size, PULONG copied)

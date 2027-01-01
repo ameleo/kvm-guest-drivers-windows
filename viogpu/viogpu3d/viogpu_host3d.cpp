@@ -30,6 +30,8 @@
 #include "helper.h"
 #include "driver.h"
 #include "viogpudo.h"
+#include "baseobj.h"
+#include "viogpu_allocation.h"
 #include "viogpu_host3d.h"
 
 #if !DBG
@@ -70,6 +72,8 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Capsets = 0;
     m_SharedAddress.QuadPart = 0;
     m_SharedSize = 0;
+    m_Epoch = 1;
+    m_ContextIds.Init(1);
 }
 
 NTSTATUS VioGpuHost3D::Start(void)
@@ -197,6 +201,163 @@ void VioGpuHost3D::Close(void)
 {
     PAGED_CODE();
     InterlockedExchange64(&m_Capsets, 0);
+    InterlockedIncrement(&m_Epoch);
+}
+
+// The largest answer about a protocol that is read: the known ones take less than 2 KB.
+#define VIOGPU_CAPSET_MAX_SIZE 0x10000
+
+// Nothing in an escape can be trusted, and what to check is not documented: the sizes, the numbers, and the address to
+// write to, which ProbeForWrite keeps in the program.
+NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+{
+    PAGED_CODE();
+
+    CONST UINT HeaderSize = FIELD_OFFSET(VIOGPU_ESCAPE, Id);
+    if (pEscape->pPrivateDriverData == NULL || pEscape->PrivateDriverDataSize < HeaderSize)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    VIOGPU_ESCAPE *pHeader = (VIOGPU_ESCAPE *)pEscape->pPrivateDriverData;
+    VOID *pData = &pHeader->Id;
+    UINT Size = min((UINT)pHeader->DataLength, pEscape->PrivateDriverDataSize - HeaderSize);
+    NTSTATUS Status;
+    switch (pHeader->Type)
+    {
+        case VIOGPU_GET_CAPS:
+            {
+                if (pHeader->DataLength < sizeof(VIOGPU_CAPSET_REQ))
+                {
+                    // VIOGPU_SET_CUSTOM_RESOLUTION.
+                    return STATUS_NOT_SUPPORTED;
+                }
+                Status = Size >= sizeof(VIOGPU_CAPSET_REQ) ? GetCapset((CONST VIOGPU_CAPSET_REQ *)pData)
+                                                           : STATUS_INVALID_PARAMETER;
+                break;
+            }
+        case VIOGPU_CTX_INIT:
+            {
+                if (Size < sizeof(VIOGPU_CTX_INIT_REQ) || pEscape->hDevice == NULL)
+                {
+                    Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                Status = CreateContext(reinterpret_cast<VIOGPU3D_DEVICE *>(pEscape->hDevice),
+                                       (VIOGPU_CTX_INIT_REQ *)pData);
+                break;
+            }
+        default:
+            return STATUS_NOT_SUPPORTED;
+    }
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s type 0x%X, %u bytes, status 0x%X\n", __FUNCTION__, pHeader->Type, Size, Status));
+    return Status;
+}
+
+NTSTATUS VioGpuHost3D::GetCapset(_In_ CONST VIOGPU_CAPSET_REQ *pRequest)
+{
+    PAGED_CODE();
+
+    if (!HasCapset(pRequest->CapsetId) || pRequest->Version > m_Infos[pRequest->CapsetId].MaxVersion ||
+        pRequest->Size == 0 || pRequest->Capset == 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ULONG DataSize = m_Infos[pRequest->CapsetId].MaxSize;
+    if (DataSize == 0 || DataSize > VIOGPU_CAPSET_MAX_SIZE)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s protocol %u has %lu bytes\n", __FUNCTION__, pRequest->CapsetId, DataSize));
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG AnswerSize = FIELD_OFFSET(GPU_RESP_CAPSET, capset_data) + DataSize;
+    PGPU_RESP_CAPSET pAnswer = (PGPU_RESP_CAPSET) new (PagedPool) UCHAR[AnswerSize];
+    if (pAnswer == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    RtlZeroMemory(pAnswer, AnswerSize);
+    NTSTATUS Status = m_pAdapter->GetCommands()->GetCapset(pRequest->CapsetId, pRequest->Version, pAnswer, AnswerSize);
+    if (NT_SUCCESS(Status))
+    {
+        // The escape runs in the program that sent it.
+        ULONG Copied = min(DataSize, pRequest->Size);
+        VOID *pTarget = (VOID *)(ULONG_PTR)pRequest->Capset;
+        __try
+        {
+            ProbeForWrite(pTarget, Copied, sizeof(UCHAR));
+            RtlCopyMemory(pTarget, pAnswer->capset_data, Copied);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+    }
+    delete[] reinterpret_cast<UCHAR *>(pAnswer);
+    return Status;
+}
+
+NTSTATUS VioGpuHost3D::CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_CTX_INIT_REQ *pRequest)
+{
+    PAGED_CODE();
+
+    if (!Has3D() || !HasCapset(pRequest->CapsetID))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ULONG Length = 0;
+    while (Length < sizeof(pRequest->DebugName) && pRequest->DebugName[Length] != 0)
+    {
+        Length++;
+    }
+
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&pDevice->Lock);
+    // One per device, even when a sleep took it: what the program made in it is gone too, so it has to start over with
+    // another device.
+    if (pDevice->ContextId == 0)
+    {
+        UINT Id = m_ContextIds.GetId();
+        LONG Epoch = m_Epoch;
+        Status = m_pAdapter->GetCommands()->CtxCreate(Id, pRequest->CapsetID, pRequest->DebugName, Length);
+        if (NT_SUCCESS(Status))
+        {
+            pDevice->ContextId = Id;
+            pDevice->Epoch = Epoch;
+            pRequest->CtxId = Id;
+        }
+        else if (Status == STATUS_IO_TIMEOUT)
+        {
+            // It may be made yet: the commands are run in order.
+            m_pAdapter->GetCommands()->CtxDestroy(Id);
+        }
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s context %u, protocol %u, %u rings, status 0x%X\n",
+                  __FUNCTION__,
+                  Id,
+                  pRequest->CapsetID,
+                  pRequest->NumRings,
+                  Status));
+    }
+    ExReleaseFastMutex(&pDevice->Lock);
+    return Status;
+}
+
+void VioGpuHost3D::DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice)
+{
+    PAGED_CODE();
+
+    ExAcquireFastMutex(&pDevice->Lock);
+    if (pDevice->ContextId != 0)
+    {
+        BOOLEAN Gone = pDevice->Epoch != m_Epoch;
+        NTSTATUS Status = Gone ? STATUS_SUCCESS : m_pAdapter->GetCommands()->CtxDestroy(pDevice->ContextId);
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("3D: %s context %u, gone already %d, status 0x%X\n", __FUNCTION__, pDevice->ContextId, Gone, Status));
+        pDevice->ContextId = 0;
+    }
+    ExReleaseFastMutex(&pDevice->Lock);
 }
 
 #pragma code_seg(pop)

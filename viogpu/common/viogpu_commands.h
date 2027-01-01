@@ -64,6 +64,9 @@ class VioGpuCommands
     NTSTATUS GetDisplayInfo(PGPU_RESP_DISP_INFO info, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
     NTSTATUS GetEdid(UINT id, PGPU_RESP_EDID edid, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
     NTSTATUS GetCapsetInfo(UINT index, PGPU_RESP_CAPSET_INFO info);
+    NTSTATUS GetCapset(UINT id, UINT version, PGPU_RESP_CAPSET capset, ULONG size);
+    NTSTATUS CtxCreate(UINT ctx_id, UINT capset_id, _In_reads_(length) CONST UCHAR *name, ULONG length);
+    NTSTATUS CtxDestroy(UINT ctx_id);
     NTSTATUS ResourceCreate2D(UINT res_id, UINT format, UINT width, UINT height);
     NTSTATUS ResourceUnref(UINT id, BOOLEAN wait = FALSE);
     NTSTATUS SetScanout(UINT scan_id, UINT res_id, UINT width, UINT height, UINT x, UINT y, BOOLEAN wait = FALSE);

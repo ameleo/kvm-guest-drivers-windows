@@ -130,6 +130,39 @@ typedef struct _VIOGPU_ADAPTERINFO
 } VIOGPU_ADAPTERINFO;
 C_ASSERT(sizeof(VIOGPU_ADAPTERINFO) == 32);
 
+// The escapes of the user-mode drivers of viogpu3d. Their data follows the header of VIOGPU_ESCAPE, at Id, and
+// DataLength is at least its size. The numbers and layouts are also those of Max and of utmapp/viogpu-wddm.
+//
+// VIOGPU_GET_CAPS has the number of VIOGPU_SET_CUSTOM_RESOLUTION, which the helpers send: viogpu3d tells them apart by
+// DataLength, 4 for the helpers' and 20 for this one.
+#define VIOGPU_GET_CAPS  0x02
+#define VIOGPU_CTX_INIT  0x200
+
+// What the host says of a protocol it has: Size bytes at most are written at Capset.
+#pragma pack(1)
+typedef struct _VIOGPU_CAPSET_REQ
+{
+    ULONG CapsetId;
+    ULONG Version;
+    ULONG Size;
+    ULONGLONG Capset; // the address in the calling program, of 32 or 64 bits
+} VIOGPU_CAPSET_REQ;
+#pragma pack()
+
+// Makes the context of the device the escape is sent on, one at most, which speaks the protocol CapsetID. It ends with
+// the device.
+#pragma pack(1)
+typedef struct _VIOGPU_CTX_INIT_REQ
+{
+    UINT CapsetID;
+    UINT NumRings;
+    UCHAR DebugName[64];
+    UINT CtxId; // out: the number of the context for the host
+} VIOGPU_CTX_INIT_REQ;
+#pragma pack()
+C_ASSERT(sizeof(VIOGPU_CAPSET_REQ) == 20);
+C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
+
 // The layout helpers and drivers of other builds share. Helpers built before VIOGPU_GET_SOURCE_RESOLUTION send an
 // 8-byte VIOGPU_ESCAPE: the data of the escapes they know fits in it.
 C_ASSERT(sizeof(VIOGPU_DISP_MODE) == 4);

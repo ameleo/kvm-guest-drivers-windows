@@ -122,8 +122,18 @@ struct VIOGPU_OPEN_ALLOCATION
     VioGpuAllocation *pAllocation;
 };
 
-// A device, whose parent is the adapter, or a context, whose parent is the device.
-struct VIOGPU3D_OBJECT
+// A device, whose parent is the adapter.
+struct VIOGPU3D_DEVICE
 {
-    HANDLE hParent;
+    HANDLE hAdapter;
+    // The context it has on the host, if it has one (VioGpuHost3D::CreateContext), under the lock.
+    FAST_MUTEX Lock;
+    UINT ContextId;
+    LONG Epoch;
+};
+
+// A context of Windows, whose parent is the device. It is not one of the host.
+struct VIOGPU3D_CONTEXT
+{
+    HANDLE hDevice;
 };

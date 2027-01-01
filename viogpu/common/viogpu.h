@@ -366,6 +366,44 @@ typedef struct virtio_gpu_resp_capset_info
 } GPU_RESP_CAPSET_INFO, *PGPU_RESP_CAPSET_INFO;
 #pragma pack()
 
+/* VIRTIO_GPU_CMD_GET_CAPSET */
+#pragma pack(1)
+typedef struct virtio_gpu_cmd_get_capset
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_id;
+    ULONG capset_version;
+} GPU_CMD_GET_CAPSET, *PGPU_CMD_GET_CAPSET;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_CAPSET, as many bytes as the capset info says */
+#pragma pack(1)
+typedef struct virtio_gpu_resp_capset
+{
+    GPU_CTRL_HDR hdr;
+    UCHAR capset_data[ANYSIZE_ARRAY];
+} GPU_RESP_CAPSET, *PGPU_RESP_CAPSET;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_CREATE: the context is hdr.ctx_id, and context_init the capset id of its protocol */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_create
+{
+    GPU_CTRL_HDR hdr;
+    ULONG nlen;
+    ULONG context_init;
+    UCHAR debug_name[64];
+} GPU_CMD_CTX_CREATE, *PGPU_CMD_CTX_CREATE;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_DESTROY */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_destroy
+{
+    GPU_CTRL_HDR hdr;
+} GPU_CMD_CTX_DESTROY, *PGPU_CMD_CTX_DESTROY;
+#pragma pack()
+
 /* A capset id names a protocol of the host; the specification numbers them from 1 to 63. */
 #define VIRTIO_GPU_MAX_CAPSET_ID   63
 

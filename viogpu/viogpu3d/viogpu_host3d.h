@@ -30,9 +30,11 @@
 #pragma once
 #include "helper.h"
 #include "viogpu.h"
+#include "viogpu_idr.h"
 #include "viogpu_component.h"
 
 class VioGpuAdapter;
+struct VIOGPU3D_DEVICE;
 
 // What the host has for 3D: the protocols it speaks, each a capset with an id, as vDRM (6), virgl (1 and 2) or Venus
 // (4). The driver gives the list to the programs as the host gave it, and knows none of them: the user-mode driver of a
@@ -73,8 +75,19 @@ class VioGpuHost3D : public VioGpuComponent
         return m_SharedSize;
     }
 
+    // The escapes of the user-mode drivers. STATUS_NOT_SUPPORTED for one that is not theirs.
+    NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
+    // Ends the context a device has on the host, if it has one.
+    void DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice);
+
   private:
     void FindSharedMemory(void);
+    BOOLEAN HasCapset(UINT Id) const
+    {
+        return Id != 0 && Id <= VIRTIO_GPU_MAX_CAPSET_ID && (GetCapsets() & (1ULL << Id)) != 0;
+    }
+    NTSTATUS GetCapset(_In_ CONST VIOGPU_CAPSET_REQ *pRequest);
+    NTSTATUS CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_CTX_INIT_REQ *pRequest);
 
     struct CAPSET
     {
@@ -88,4 +101,7 @@ class VioGpuHost3D : public VioGpuComponent
     volatile LONG64 m_Capsets;
     PHYSICAL_ADDRESS m_SharedAddress;
     ULONGLONG m_SharedSize;
+    // Changes when the device closes: the host then forgets every context, so one of another epoch is gone.
+    volatile LONG m_Epoch;
+    VioGpuIdr m_ContextIds;
 };
