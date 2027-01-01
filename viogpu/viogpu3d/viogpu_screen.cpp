@@ -249,6 +249,9 @@ void VioGpuScreen::Leave(_In_ VioGpuAllocation *pSurface)
 void VioGpuScreen::ThreadRoutine(_In_ PVOID Context)
 {
     PAGED_CODE();
+    // Windows resets the adapter when a flip takes two seconds, which happened with the processors busy and the thread
+    // at the priority of the programs.
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     reinterpret_cast<VioGpuScreen *>(Context)->Run();
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

@@ -98,6 +98,9 @@ void VioGpuEngine::Stop(void)
 void VioGpuEngine::ThreadRoutine(_In_ PVOID Context)
 {
     PAGED_CODE();
+    // Windows resets the adapter when a submission takes two seconds: programs that keep the processors busy may not
+    // hold the thread back for that long.
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     reinterpret_cast<VioGpuEngine *>(Context)->Run();
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
