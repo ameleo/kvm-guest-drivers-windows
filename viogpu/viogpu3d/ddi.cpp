@@ -671,7 +671,7 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
     }
     else
     {
-        pAdapter->GetScreen()->ClearPages(pAllocation);
+        pAdapter->GetScreen()->ClearPages(pAllocation, FALSE);
     }
     return STATUS_SUCCESS;
 }

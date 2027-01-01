@@ -492,19 +492,20 @@ NTSTATUS APIENTRY VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter,
         if (!pAllocation->IsSurface() && pAdapter != NULL)
         {
             // First off the screen.
-            pAdapter->GetScreen()->ClearPages(pAllocation);
+            pAdapter->GetScreen()->ClearPages(pAllocation, TRUE);
             pAdapter->GetHost3D()->DestroyMemory(pAllocation->GetMemory());
         }
         else if (pAdapter != NULL)
         {
-            pAdapter->GetScreen()->ClearPages(pAllocation);
+            pAdapter->GetScreen()->ClearPages(pAllocation, TRUE);
         }
         delete pAllocation;
     }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_DESCRIBEALLOCATION *pDescribeAllocation)
+NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter,
+                                             _Inout_ DXGKARG_DESCRIBEALLOCATION *pDescribeAllocation)
 {
     PAGED_CODE();
 
@@ -525,6 +526,13 @@ NTSTATUS APIENTRY VioGpu3DDescribeAllocation(_In_ CONST HANDLE, _Inout_ DXGKARG_
     pDescribeAllocation->MultisampleMethod.NumSamples = 0;
     pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0;
     pDescribeAllocation->RefreshRate = pSurface->RefreshRate;
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (!IsSurface && pPicture->IsPrimary && pAdapter != NULL)
+    {
+        // Windows refuses to set a mode with a primary that has none. Every mode on offer has this one.
+        pDescribeAllocation->RefreshRate.Numerator = pAdapter->GetController()->GetRefreshRate();
+        pDescribeAllocation->RefreshRate.Denominator = 1;
+    }
     pDescribeAllocation->PrivateDriverFormatAttribute = 0;
     return STATUS_SUCCESS;
 }

@@ -53,7 +53,9 @@ void VioGpuScreen::Init(_In_ VioGpuAdapter *pAdapter)
     for (UINT i = 0; i < MAX_VIEWS; i++)
     {
         m_Address[i] = 0;
+        m_NamedAddress[i] = 0;
         m_Shown[i] = 0;
+        m_pLeft[i] = NULL;
     }
     m_Named = 0;
     m_Whole = 0;
@@ -99,6 +101,7 @@ void VioGpuScreen::Stop(void)
     {
         InitializeListHead(RemoveHeadList(&m_Surfaces));
     }
+    RtlZeroMemory(m_pLeft, sizeof(m_pLeft));
     KeReleaseGuardedMutex(&m_Mutex);
 }
 
@@ -130,9 +133,19 @@ void VioGpuScreen::SetPages(_Inout_ VioGpuAllocation *pSurface,
     PAGED_CODE();
 
     KeAcquireGuardedMutex(&m_Mutex);
+    Leave(pSurface);
     RemoveEntryList(&pSurface->m_Entry);
     pSurface->SetPages(Address, pMdl, MdlOffset, PageCount);
     InsertTailList(&m_Surfaces, &pSurface->m_Entry);
+    for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
+    {
+        if (m_pLeft[SourceId] == pSurface)
+        {
+            // Unless Windows named another one meanwhile.
+            InterlockedCompareExchange64(&m_Address[SourceId], Address.QuadPart, 0);
+            m_pLeft[SourceId] = NULL;
+        }
+    }
     KeReleaseGuardedMutex(&m_Mutex);
     for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
     {
@@ -144,28 +157,49 @@ void VioGpuScreen::SetPages(_Inout_ VioGpuAllocation *pSurface,
     }
 }
 
-void VioGpuScreen::ClearPages(_Inout_ VioGpuAllocation *pSurface)
+void VioGpuScreen::ClearPages(_Inout_ VioGpuAllocation *pSurface, BOOLEAN Destroyed)
 {
     PAGED_CODE();
 
     KeAcquireGuardedMutex(&m_Mutex);
-    RemoveEntryList(&pSurface->m_Entry);
-    InitializeListHead(&pSurface->m_Entry);
-    for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
+    Leave(pSurface);
+    for (UINT SourceId = 0; Destroyed && SourceId < MAX_VIEWS; SourceId++)
     {
-        if (m_Shown[SourceId] != 0 && m_Shown[SourceId] == pSurface->GetAddress().QuadPart)
+        if (m_pLeft[SourceId] == pSurface)
         {
-            m_Shown[SourceId] = 0;
-            if (m_IsOpen && !pSurface->IsSurface())
-            {
-                // Windows is not expected to take away what a source still scans out.
-                DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p is on source %u\n", __FUNCTION__, pSurface, SourceId));
-                m_pAdapter->GetController()->ShowOwn(SourceId);
-            }
+            m_pLeft[SourceId] = NULL;
         }
     }
+    RemoveEntryList(&pSurface->m_Entry);
+    InitializeListHead(&pSurface->m_Entry);
     pSurface->ClearPages();
     KeReleaseGuardedMutex(&m_Mutex);
+}
+
+// A surface is about to leave its address, if it has one. Under the mutex.
+void VioGpuScreen::Leave(_In_ VioGpuAllocation *pSurface)
+{
+    PAGED_CODE();
+
+    LONG64 Address = pSurface->GetAddress().QuadPart;
+    for (UINT SourceId = 0; Address != 0 && SourceId < MAX_VIEWS; SourceId++)
+    {
+        if (InterlockedCompareExchange64(&m_Address[SourceId], 0, Address) == Address)
+        {
+            m_pLeft[SourceId] = pSurface;
+        }
+        if (m_Shown[SourceId] != Address)
+        {
+            continue;
+        }
+        m_Shown[SourceId] = 0;
+        if (m_IsOpen && !pSurface->IsSurface() && m_pAdapter->GetController()->ShowsImage(SourceId))
+        {
+            // Windows is not expected to take away what a source still scans out.
+            DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s %p is on source %u\n", __FUNCTION__, pSurface, SourceId));
+            m_pAdapter->GetController()->ShowOwn(SourceId);
+        }
+    }
 }
 
 void VioGpuScreen::ThreadRoutine(_In_ PVOID Context)
@@ -209,14 +243,15 @@ NTSTATUS VioGpuScreen::ShowMemory(UINT SourceId, _In_ VioGpuAllocation *pImage)
     Image.Offset = pMemory->Picture.Offset;
     NTSTATUS Status = m_pAdapter->GetController()->ShowImage(SourceId, &Image);
     DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
-             ("3D: %s source %u, %p, resource %u, %ux%u, status 0x%X\n",
+             ("3D: %s source %u, %p, resource %u, %ux%u, status 0x%X, %s\n",
               __FUNCTION__,
               SourceId,
               pImage,
               Image.ResourceId,
               Image.Width,
               Image.Height,
-              Status));
+              Status,
+              m_pAdapter->GetController()->ShowsImage(SourceId) ? "on screen" : "hidden"));
     return Status;
 }
 
@@ -296,6 +331,7 @@ void VioGpuScreen::SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address)
     if (SourceId < MAX_VIEWS)
     {
         InterlockedExchange64(&m_Address[SourceId], Address.QuadPart);
+        InterlockedExchange64(&m_NamedAddress[SourceId], Address.QuadPart);
         InterlockedOr(&m_Named, (LONG)(1UL << SourceId));
         KeInsertQueueDpc(&m_WakeDpc, NULL, NULL);
     }
@@ -348,6 +384,12 @@ void VioGpuScreen::Run(void)
         }
         LONG Named = InterlockedExchange(&m_Named, 0);
         LONG Whole = InterlockedExchange(&m_Whole, 0);
+        // Before what is shown is read: an address named later is reported the next time.
+        LONG64 Reports[MAX_VIEWS];
+        for (UINT SourceId = 0; SourceId < MAX_VIEWS; SourceId++)
+        {
+            Reports[SourceId] = InterlockedCompareExchange64(&m_NamedAddress[SourceId], 0, 0);
+        }
         RECT Dirty[MAX_VIEWS];
         KIRQL OldIrql;
         KeAcquireSpinLock(&m_Lock, &OldIrql);
@@ -369,8 +411,9 @@ void VioGpuScreen::Run(void)
             }
             if (IsNamed)
             {
+                // Even when the surface has left it since.
                 PHYSICAL_ADDRESS Reported;
-                Reported.QuadPart = Address;
+                Reported.QuadPart = Reports[SourceId];
                 m_pAdapter->GetVSync()->SetSourceAddress(SourceId, Reported);
             }
         }

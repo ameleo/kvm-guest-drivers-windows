@@ -51,13 +51,15 @@ class VioGpuScreen : public VioGpuComponent
     void Close(void) override;
 
     // The surfaces Windows has in the segment, from VioGpuAllocation::SetPages to ClearPages, which these call: none
-    // goes away while it is read.
+    // goes away while it is read. An address that Windows named as a primary stands for the surface that is there: when
+    // the surface leaves it, the source forgets it, or it would show whatever Windows puts there next, and takes the
+    // surface up again where Windows maps it back, unless it is destroyed.
     void SetPages(_Inout_ VioGpuAllocation *pSurface,
                   PHYSICAL_ADDRESS Address,
                   _In_ PMDL pMdl,
                   ULONG MdlOffset,
                   SIZE_T PageCount);
-    void ClearPages(_Inout_ VioGpuAllocation *pSurface);
+    void ClearPages(_Inout_ VioGpuAllocation *pSurface, BOOLEAN Destroyed);
 
     // The address, in the segment, of the primary a source scans out from now on. At any IRQL.
     void SetSourceAddress(UINT SourceId, PHYSICAL_ADDRESS Address);
@@ -73,6 +75,7 @@ class VioGpuScreen : public VioGpuComponent
     NTSTATUS Show(UINT SourceId, LONG64 Address, BOOLEAN Whole, RECT Rect);
     NTSTATUS ShowMemory(UINT SourceId, _In_ VioGpuAllocation *pImage);
     VioGpuAllocation *Find(LONG64 Address);
+    void Leave(_In_ VioGpuAllocation *pSurface);
 
     VioGpuAdapter *m_pAdapter;
     HANDLE m_hThread;
@@ -80,9 +83,10 @@ class VioGpuScreen : public VioGpuComponent
     // There is something to show, or the thread is to end. Set through the DPC from above DISPATCH_LEVEL.
     KEVENT m_Work;
     KDPC m_WakeDpc;
-    // Per source, its primary, 0 before any, and a bit when Windows named it, which VSync is to report, and when it is
-    // to be shown whole.
+    // Per source, its primary, 0 for none, the last address that Windows named, and a bit when VSync is to report that
+    // one, and when the source is to be shown whole.
     volatile LONG64 m_Address[MAX_VIEWS];
+    volatile LONG64 m_NamedAddress[MAX_VIEWS];
     volatile LONG m_Named;
     volatile LONG m_Whole;
     // Per source, what changed, empty for nothing, under the lock.
@@ -95,4 +99,6 @@ class VioGpuScreen : public VioGpuComponent
     BOOLEAN m_IsOpen;
     // Per source, the address of what it shows, 0 for nothing. Under the mutex.
     LONG64 m_Shown[MAX_VIEWS];
+    // Per source, its primary while it has no pages: only to be compared, NULL for none. Under the mutex.
+    CONST VioGpuAllocation *m_pLeft[MAX_VIEWS];
 };
