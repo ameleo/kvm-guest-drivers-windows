@@ -311,7 +311,8 @@ void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT y
 }
 
 // Builds pDisplay's modes from its EDID: 640x480 and 1024x768, the display's preferred mode, then the others the EDID
-// describes.
+// describes. The refresh rate is that of the EDID's first detailed timing, where QEMU puts the one its display backend
+// asks for.
 void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
 {
     PAGED_CODE();
@@ -319,17 +320,21 @@ void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
     VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES];
     VIOGPU_DISP_MODE preferred = {0};
 
+    ULONG rate = EdidGetRefreshRate(pDisplay->Edid, pDisplay->EdidSize);
+    pDisplay->RefreshRate = (rate >= VIOGPU_MIN_REFRESH_RATE && rate <= VIOGPU_MAX_REFRESH_RATE) ? rate
+                                                                                                 : VIOGPU_REFRESH_RATE;
     pDisplay->ModeCount = 0;
     AddMode(pDisplay, MIN_WIDTH_SIZE, MIN_HEIGHT_SIZE);
     AddMode(pDisplay, NOM_WIDTH_SIZE, NOM_HEIGHT_SIZE);
 
     ULONG count = EdidGetModes(pDisplay->Edid, pDisplay->EdidSize, modes, ARRAYSIZE(modes), &preferred);
     DbgPrint(TRACE_LEVEL_INFORMATION,
-             ("%s: %d EDID mode(s), preferred %dx%d\n",
+             ("%s: %d EDID mode(s), preferred %dx%d, %u Hz\n",
               __FUNCTION__,
               count,
               preferred.XResolution,
-              preferred.YResolution));
+              preferred.YResolution,
+              pDisplay->RefreshRate));
     // The display's preferred mode first, so that a full table cannot drop it.
     if (preferred.XResolution != 0)
     {

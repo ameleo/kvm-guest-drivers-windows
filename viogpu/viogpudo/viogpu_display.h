@@ -36,6 +36,11 @@
 
 class VioGpuAdapter;
 
+// The refresh rate of a display whose EDID gives none, and the rates taken from one, in Hz.
+#define VIOGPU_REFRESH_RATE     60
+#define VIOGPU_MIN_REFRESH_RATE 24
+#define VIOGPU_MAX_REFRESH_RATE 240
+
 // The most modes the driver offers for a display, besides the custom mode.
 #define VIOGPU_MAX_MODES 64
 
@@ -67,6 +72,8 @@ typedef struct _VIOGPU_DISPLAY
     // The modes from that EDID, and 640x480 and 1024x768, each one the driver can back.
     ULONG ModeCount;
     VIOGPU_DISP_MODE Modes[VIOGPU_MAX_MODES];
+    // The refresh rate from that EDID, in Hz.
+    ULONG RefreshRate;
 } VIOGPU_DISPLAY, *PVIOGPU_DISPLAY;
 
 // One of the device's outputs, as the driver knows it.
@@ -91,6 +98,8 @@ struct VioGpuSource
     // The size of the source mode, which the frame buffer has: that of the last commit that made one, 1024x768 before.
     ULONG Width;
     ULONG Height;
+    // The refresh rate of the target mode of the last commit with a path, in Hz, 0 before.
+    ULONG RefreshRate;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
     // The scanout the source's path drives, D3DDDI_ID_UNINITIALIZED while it has none.
     UINT ScanoutId;
@@ -112,6 +121,7 @@ typedef struct _VIOGPU_SOURCE_STATE
     UINT ScanoutId;
     ULONG Width;
     ULONG Height;
+    ULONG RefreshRate;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
 } VIOGPU_SOURCE_STATE, *PVIOGPU_SOURCE_STATE;
 
@@ -152,6 +162,7 @@ typedef struct _VIOGPU_SOURCE_VIEW
     UINT ShownOn;
     ULONG Width;
     ULONG Height;
+    ULONG RefreshRate;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
 } VIOGPU_SOURCE_VIEW, *PVIOGPU_SOURCE_VIEW;
 
@@ -197,6 +208,7 @@ class VioGpuDisplayController : public VioGpuComponent
     // A scanout the driver does not present has no modes, and 1024x768 as its custom mode.
     ULONG GetModes(UINT ScanoutId, VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1]);
     VIOGPU_DISP_MODE GetCustomMode(UINT ScanoutId);
+    ULONG GetRefreshRate(void);
     NTSTATUS GetEscapeMode(_Out_ PVIOGPU_DISP_MODE pMode);
     NTSTATUS SetEscapeMode(USHORT Width,
                            USHORT Height,

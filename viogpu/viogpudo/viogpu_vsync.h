@@ -34,16 +34,14 @@
 
 class VioGpuAdapter;
 
-// The refresh rate of every mode, and of the VSync the driver reports.
-#define VIOGPU_REFRESH_RATE 60
-
 // The VSync. virtio-gpu has no vertical blank, and a display-only driver that does not report VSync must leave its
 // modes' refresh rate unspecified: dxgkrnl then makes up VSync itself, at 64 Hz in a QEMU guest (measured). So the
-// driver makes one up at VIOGPU_REFRESH_RATE: while Windows has VSync enabled, the device is open and a target has a
-// committed path, a timer reports DXGK_INTERRUPT_DISPLAYONLY_VSYNC on every target with a committed path, as the ISR
-// would; GetScanLine derives the scan line from the time since the last VSync of the 60 Hz grid the timer follows,
-// whether or not it was reported. The modes' signal has no blanking
-// (BuildVideoSignalInfo), the scan line has: without one, a caller waiting for the blank would wait forever.
+// driver makes one up, at the refresh rate of the mode Windows committed last: the one the host's EDID gave when
+// Windows read the modes (VioGpuDisplayController::GetRefreshRate). While Windows has VSync enabled, the device is open
+// and a target has a committed path, a timer reports DXGK_INTERRUPT_DISPLAYONLY_VSYNC on every target with a committed
+// path, as the ISR would; GetScanLine derives the scan line from the time since the last VSync of the grid the timer
+// follows, whether or not it was reported. The modes' signal has no blanking (BuildVideoSignalInfo), the scan line has:
+// without one, a caller waiting for the blank would wait forever.
 //
 // A component: the timer lives from Start to Stop, and runs only between Open and Close. A listener of the display
 // controller: each commit tells it which targets have a path, and their lines.
@@ -79,6 +77,8 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     BOOLEAN m_Open;
     BOOLEAN m_Targets;
     volatile BOOLEAN m_Running;
+    // A refresh period, in 100 ns units of the interrupt time. A commit changes it, and Tick and GetScanLine read it.
+    volatile LONG64 m_Period;
     // The VSync the timer is set for (Update, Tick); Tick logs a long delay from it, and nothing else reads it.
     LONG64 m_Due;
     // VSyncs Tick could not report since the last one it did: DxgkCbSynchronizeExecution failed, or the adapter's

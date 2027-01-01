@@ -62,4 +62,8 @@ void EdidSetChecksum(UCHAR *block);
 // preferred-timing feature bit; else a DisplayID timing marked preferred), or 0x0.
 ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred);
 
+// The refresh rate of the base block's first detailed timing, in whole Hz, or 0 without one. size must come from
+// EdidValidSize.
+ULONG EdidGetRefreshRate(const UCHAR *edid, ULONG size);
+
 extern UCHAR g_gpu_edid[EDID_V1_BLOCK_SIZE];

@@ -997,12 +997,13 @@ NTSTATUS VioGpuDod::GetOfferedModes(UINT ScanoutId,
     return STATUS_SUCCESS;
 }
 
-// The size of the target mode pinned on TargetId in hVidPn, if one is.
+// The size of the target mode pinned on TargetId in hVidPn, if one is, and its refresh rate in Hz, 0 without one.
 NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
                                         _In_ CONST DXGK_VIDPN_INTERFACE *pVidPnInterface,
                                         D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                         _Out_ D3DKMDT_2DREGION *pSize,
-                                        _Out_ PBOOLEAN pPinned)
+                                        _Out_ PBOOLEAN pPinned,
+                                        _Out_opt_ PULONG pRefreshRate)
 {
     PAGED_CODE();
 
@@ -1013,6 +1014,10 @@ NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
     pSize->cx = 0;
     pSize->cy = 0;
     *pPinned = FALSE;
+    if (pRefreshRate != NULL)
+    {
+        *pRefreshRate = 0;
+    }
 
     NTSTATUS Status = pVidPnInterface->pfnAcquireTargetModeSet(hVidPn,
                                                                TargetId,
@@ -1041,6 +1046,11 @@ NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
     {
         *pSize = pPinnedTargetModeInfo->VideoSignalInfo.ActiveSize;
         *pPinned = TRUE;
+        CONST D3DDDI_RATIONAL *pFreq = &pPinnedTargetModeInfo->VideoSignalInfo.VSyncFreq;
+        if (pRefreshRate != NULL && pFreq->Denominator != 0)
+        {
+            *pRefreshRate = pFreq->Numerator / pFreq->Denominator;
+        }
         pVidPnTargetModeSetInterface->pfnReleaseModeInfo(hVidPnTargetModeSet, pPinnedTargetModeInfo);
     }
     pVidPnInterface->pfnReleaseTargetModeSet(hVidPn, hVidPnTargetModeSet);
@@ -1122,12 +1132,13 @@ VOID VioGpuDod::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo
     pVideoSignalInfo->ActiveSize = pVideoSignalInfo->TotalSize;
 
     // A display-only driver that reports VSync gives its modes their frequencies; Windows refuses one that does not.
-    pVideoSignalInfo->VSyncFreq.Numerator = VIOGPU_REFRESH_RATE;
+    ULONG RefreshRate = m_pHWDevice->GetController()->GetRefreshRate();
+    pVideoSignalInfo->VSyncFreq.Numerator = RefreshRate;
     pVideoSignalInfo->VSyncFreq.Denominator = 1;
-    pVideoSignalInfo->HSyncFreq.Numerator = pVideoSignalInfo->TotalSize.cy * VIOGPU_REFRESH_RATE;
+    pVideoSignalInfo->HSyncFreq.Numerator = pVideoSignalInfo->TotalSize.cy * RefreshRate;
     pVideoSignalInfo->HSyncFreq.Denominator = 1;
     pVideoSignalInfo->PixelRate = (SIZE_T)pVideoSignalInfo->TotalSize.cx * pVideoSignalInfo->TotalSize.cy *
-                                  VIOGPU_REFRESH_RATE;
+                                  RefreshRate;
     pVideoSignalInfo->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
@@ -2052,6 +2063,17 @@ NTSTATUS VioGpuDod::ReadSourceState(D3DKMDT_HVIDPN hVidPn,
     pState->HasPath = TRUE;
     pState->ScanoutId = pVidPnPresentPath->VidPnTargetId;
     pState->Rotation = pVidPnPresentPath->ContentTransformation.Rotation;
+    {
+        // For the VSync only: without it the rate of the modes on offer stands in.
+        D3DKMDT_2DREGION TargetSize;
+        BOOLEAN TargetPinned;
+        GetPinnedTargetSize(hVidPn,
+                            pVidPnInterface,
+                            pState->ScanoutId,
+                            &TargetSize,
+                            &TargetPinned,
+                            &pState->RefreshRate);
+    }
 
 ReadSourceStateExit:
     if (pVidPnPresentPath != NULL)

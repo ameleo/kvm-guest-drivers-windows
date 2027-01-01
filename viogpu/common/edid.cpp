@@ -400,6 +400,21 @@ void EdidSetChecksum(UCHAR *block)
     block[EDID_OFFSET_CHECKSUM] = (UCHAR)(0x100 - sum);
 }
 
+ULONG EdidGetRefreshRate(const UCHAR *edid, ULONG size)
+{
+    if (size < EDID_BLOCK_SIZE)
+    {
+        return 0;
+    }
+    // The pixel clock in units of 10 kHz, then the active and blanking pixels, and the active and blanking lines.
+    const UCHAR *timing = edid + 54;
+    ULONG clock = timing[0] | (timing[1] << 8);
+    ULONG pixels = (timing[2] | ((timing[4] & 0xF0) << 4)) + (timing[3] | ((timing[4] & 0x0F) << 8));
+    ULONG lines = (timing[5] | ((timing[7] & 0xF0) << 4)) + (timing[6] | ((timing[7] & 0x0F) << 8));
+    ULONGLONG total = (ULONGLONG)pixels * lines;
+    return (clock == 0 || total == 0) ? 0 : (ULONG)((clock * 10000ULL + total / 2) / total);
+}
+
 ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred)
 {
     EDID_MODE_LIST list = {modes, 0, maxModes};

@@ -420,7 +420,8 @@ class VioGpuDod
                                  _In_ CONST DXGK_VIDPN_INTERFACE *pVidPnInterface,
                                  D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                  _Out_ D3DKMDT_2DREGION *pSize,
-                                 _Out_ PBOOLEAN pPinned);
+                                 _Out_ PBOOLEAN pPinned,
+                                 _Out_opt_ PULONG pRefreshRate = NULL);
     NTSTATUS AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *pVidPnSourceModeSetInterface,
                                  D3DKMDT_HVIDPNSOURCEMODESET hVidPnSourceModeSet,
                                  UINT ScanoutId,

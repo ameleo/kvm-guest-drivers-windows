@@ -162,6 +162,7 @@ BOOLEAN VioGpuDisplayController::Publish(UINT ScanoutId,
         pDisplay->EdidSize = pPublished->EdidSize;
         RtlCopyMemory(pDisplay->Modes, pPublished->Modes, sizeof(pPublished->Modes));
         pDisplay->ModeCount = pPublished->ModeCount;
+        pDisplay->RefreshRate = pPublished->RefreshRate;
     }
     BOOLEAN sizeChanged = pDisplay->HostWidth != pPublished->HostWidth ||
                           pDisplay->HostHeight != pPublished->HostHeight;
@@ -305,6 +306,18 @@ VIOGPU_DISP_MODE VioGpuDisplayController::GetCustomMode(UINT ScanoutId)
     mode = m_Scanouts[ScanoutId].Display.Custom;
     Unlock();
     return mode;
+}
+
+// The refresh rate of the modes on offer, in Hz: that of scanout 0's display. One rate for all the displays, as one
+// timer makes the VSync of them all.
+ULONG VioGpuDisplayController::GetRefreshRate(void)
+{
+    PAGED_CODE();
+
+    LockShared();
+    ULONG rate = m_Scanouts[0].Display.RefreshRate;
+    Unlock();
+    return rate != 0 ? rate : VIOGPU_REFRESH_RATE;
 }
 
 // The next generation (VIOGPU_DISPLAY.Generation): never 0, which a helper takes for a driver without generations, and
@@ -901,6 +914,7 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
     if (pState->HasPath)
     {
         pSource->Rotation = pState->Rotation;
+        pSource->RefreshRate = pState->RefreshRate;
     }
     if (!same && NT_SUCCESS(status) && pState->HasPath)
     {
@@ -963,6 +977,7 @@ void VioGpuDisplayController::GetSource(UINT SourceId, _Out_ PVIOGPU_SOURCE_VIEW
         pView->ShownOn = D3DDDI_ID_UNINITIALIZED;
         pView->Width = 0;
         pView->Height = 0;
+        pView->RefreshRate = 0;
         pView->Rotation = D3DKMDT_VPPR_IDENTITY;
         return;
     }
@@ -971,6 +986,7 @@ void VioGpuDisplayController::GetSource(UINT SourceId, _Out_ PVIOGPU_SOURCE_VIEW
     pView->ShownOn = pSource->ShownOn;
     pView->Width = pSource->Width;
     pView->Height = pSource->Height;
+    pView->RefreshRate = pSource->RefreshRate;
     pView->Rotation = pSource->Rotation;
     Unlock();
 }

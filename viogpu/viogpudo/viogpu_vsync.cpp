@@ -37,13 +37,13 @@
 #endif
 
 // A refresh period, in 100 ns units of the interrupt time.
-#define VIOGPU_VSYNC_PERIOD  (10000000LL / VIOGPU_REFRESH_RATE)
+#define VIOGPU_VSYNC_PERIOD(Rate)  (10000000LL / (Rate))
 // The vertical blank: the first tenth of a period, from the VSync.
-#define VIOGPU_VSYNC_BLANK   (VIOGPU_VSYNC_PERIOD / 10)
+#define VIOGPU_VSYNC_BLANK(Period) ((Period) / 10)
 // The lines GetScanLine counts on a target without a path.
-#define VIOGPU_NOMINAL_LINES 1080
+#define VIOGPU_NOMINAL_LINES       1080
 // A VSync this late is logged: the guest stalled, and Windows may reset the adapter (TdrDodVSyncDelay, 2 s).
-#define VIOGPU_VSYNC_STALL   (10000000LL)
+#define VIOGPU_VSYNC_STALL         (10000000LL)
 
 // Non-paged: Tick calls it at DISPATCH_LEVEL.
 static LONG64 InterruptTime(void)
@@ -54,9 +54,9 @@ static LONG64 InterruptTime(void)
 
 // The first VSync after Time. The VSyncs fall on the whole multiples of the period, counted in interrupt time from
 // boot: the phase is the same whenever the timer runs, as a display keeps scanning while its interrupt is off.
-static LONG64 NextVSync(LONG64 Time)
+static LONG64 NextVSync(LONG64 Time, LONG64 Period)
 {
-    return (Time / VIOGPU_VSYNC_PERIOD + 1) * VIOGPU_VSYNC_PERIOD;
+    return (Time / Period + 1) * Period;
 }
 
 PAGED_CODE_SEG_BEGIN
@@ -70,6 +70,7 @@ VioGpuVSync::VioGpuVSync(void)
     m_Open = FALSE;
     m_Targets = FALSE;
     m_Running = FALSE;
+    m_Period = VIOGPU_VSYNC_PERIOD(VIOGPU_REFRESH_RATE);
     m_Due = 0;
     m_Unreported = 0;
     for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
@@ -159,6 +160,12 @@ void VioGpuVSync::SourceCommitted(UINT SourceId, UINT OldScanoutId, UINT NewScan
         m_pAdapter->GetController()->GetSource(SourceId, &View);
         m_Source[NewScanoutId] = SourceId;
         InterlockedExchange(&m_Lines[NewScanoutId], (LONG)View.Height);
+        ULONG Rate = View.RefreshRate != 0 ? View.RefreshRate : m_pAdapter->GetController()->GetRefreshRate();
+        LONG64 Period = VIOGPU_VSYNC_PERIOD(Rate);
+        if (InterlockedExchange64(&m_Period, Period) != Period)
+        {
+            DbgPrint(TRACE_LEVEL_INFORMATION, ("<--> %s VSync at %u Hz\n", __FUNCTION__, Rate));
+        }
     }
     BOOLEAN Targets = FALSE;
     for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
@@ -188,7 +195,7 @@ void VioGpuVSync::Update(void)
     if (Run)
     {
         LONG64 Now = InterruptTime();
-        m_Due = NextVSync(Now);
+        m_Due = NextVSync(Now, m_Period);
         ExSetTimer(m_pTimer, Now - m_Due, 0, NULL);
     }
     else
@@ -221,11 +228,11 @@ NTSTATUS VioGpuVSync::GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
     {
         Lines = VIOGPU_NOMINAL_LINES;
     }
-    LONG64 Phase = InterruptTime() % VIOGPU_VSYNC_PERIOD;
-    pGetScanLine->InVerticalBlank = Phase < VIOGPU_VSYNC_BLANK;
-    pGetScanLine->ScanLine = Phase < VIOGPU_VSYNC_BLANK ? 0
-                                                        : (UINT)(Lines * (Phase - VIOGPU_VSYNC_BLANK) /
-                                                                 (VIOGPU_VSYNC_PERIOD - VIOGPU_VSYNC_BLANK));
+    LONG64 Period = m_Period;
+    LONG64 Blank = VIOGPU_VSYNC_BLANK(Period);
+    LONG64 Phase = InterruptTime() % Period;
+    pGetScanLine->InVerticalBlank = Phase < Blank;
+    pGetScanLine->ScanLine = Phase < Blank ? 0 : (UINT)(Lines * (Phase - Blank) / (Period - Blank));
     return STATUS_SUCCESS;
 }
 PAGED_CODE_SEG_END
@@ -251,6 +258,7 @@ VOID VioGpuVSync::Tick(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         return;
     }
     LONG64 Now = InterruptTime();
+    LONG64 Period = pThis->m_Period;
     LONG64 Late = Now - pThis->m_Due;
     if (Late >= VIOGPU_VSYNC_STALL)
     {
@@ -258,9 +266,9 @@ VOID VioGpuVSync::Tick(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
                  ("<--> %s VSync %I64d ms late, %I64d skipped\n",
                   __FUNCTION__,
                   Late / 10000,
-                  Late / VIOGPU_VSYNC_PERIOD));
+                  Late / Period));
     }
-    pThis->m_Due = NextVSync(Now + VIOGPU_VSYNC_PERIOD / 2);
+    pThis->m_Due = NextVSync(Now + Period / 2, Period);
     ExSetTimer(Timer, Now - pThis->m_Due, 0, NULL);
 
     NTSTATUS Status = pDxgkInterface->DxgkCbSynchronizeExecution(pDxgkInterface->DeviceHandle,
