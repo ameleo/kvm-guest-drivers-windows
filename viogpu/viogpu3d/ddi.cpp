@@ -1156,12 +1156,13 @@ static BOOLEAN IsFromProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCom
            !reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pSubmitCommand->hContext)->IsSystem;
 }
 
-// What VioGpu3DPresent wrote for a program: Windows sets the flag for a buffer that DxgkDdiPresent made, and none of
-// the private data is then the program's.
+// What VioGpu3DPresent wrote for a program: Windows sets the flag for a buffer that DxgkDdiPresent made.
+// DmaBufferUmdPrivateDataSize is then how much it wrote, which the documentation does not say. What follows in the
+// buffer may be left from a program.
 static BOOLEAN IsPresentOfProgram(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
     return pSubmitCommand->Flags.Present && !pSubmitCommand->Flags.NullRendering &&
-           pSubmitCommand->DmaBufferUmdPrivateDataSize == 0;
+           pSubmitCommand->DmaBufferUmdPrivateDataSize <= pSubmitCommand->DmaBufferPrivateDataSize;
 }
 
 // The same for a context with virtual addresses, into the same queue.
@@ -1180,21 +1181,25 @@ static NTSTATUS APIENTRY VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter
         return pAdapter->GetEngine()->SubmitProgram(reinterpret_cast<CONST VIOGPU3D_DEVICE *>(pContext->hDevice),
                                                     pSubmitCommand);
     }
-    VIOGPU_DMA_RECORD *pRecords = HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags) ||
-                                          IsPresentOfProgram(pSubmitCommand)
-                                      ? (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData
-                                      : NULL;
+    VIOGPU_DMA_RECORD *pRecords = NULL;
+    UINT RecordsSize = 0;
+    if (HasRecords(pSubmitCommand->hContext, pSubmitCommand->Flags))
+    {
+        pRecords = (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData;
+        RecordsSize = pSubmitCommand->DmaBufferPrivateDataSize;
+    }
+    else if (IsPresentOfProgram(pSubmitCommand))
+    {
+        pRecords = (VIOGPU_DMA_RECORD *)pSubmitCommand->pDmaBufferPrivateData;
+        RecordsSize = pSubmitCommand->DmaBufferUmdPrivateDataSize;
+    }
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s flags 0x%X, %u bytes of the program, records %d\n",
-              __FUNCTION__,
-              pSubmitCommand->Flags.Value,
-              pSubmitCommand->DmaBufferUmdPrivateDataSize,
-              pRecords != NULL));
+             ("3D: %s flags 0x%X, %u bytes of records\n", __FUNCTION__, pSubmitCommand->Flags.Value, RecordsSize));
     pAdapter->GetEngine()->Submit(pSubmitCommand->SubmissionFenceId,
                                   pSubmitCommand->NodeOrdinal,
                                   pSubmitCommand->EngineOrdinal,
                                   pRecords,
-                                  pSubmitCommand->DmaBufferPrivateDataSize);
+                                  RecordsSize);
     return STATUS_SUCCESS;
 }
 
