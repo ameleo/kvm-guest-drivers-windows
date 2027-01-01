@@ -62,8 +62,9 @@ void EdidSetChecksum(UCHAR *block);
 // preferred-timing feature bit; else a DisplayID timing marked preferred), or 0x0.
 ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred);
 
-// The refresh rate of the base block's first detailed timing, in whole Hz, or 0 without one. size must come from
-// EdidValidSize.
+// The refresh rate of the display, in whole Hz: that of the base block's first detailed timing, or, without one, of the
+// DisplayID timing the display prefers, or the first. A base block timing holds a pixel clock up to 655.35 MHz only:
+// QEMU puts a larger mode in a DisplayID extension instead. 0 when there is none. size must come from EdidValidSize.
 ULONG EdidGetRefreshRate(const UCHAR *edid, ULONG size);
 
 extern UCHAR g_gpu_edid[EDID_V1_BLOCK_SIZE];

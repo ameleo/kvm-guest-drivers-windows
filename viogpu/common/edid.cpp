@@ -306,13 +306,14 @@ static void ParseCtaExtension(EDID_MODE_LIST *list, const UCHAR *ext)
     }
 }
 
-static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, VIOGPU_DISP_MODE *preferred)
+// The end of the data blocks of a DisplayID extension, which start at byte 5, or 0 when its section is invalid.
+static ULONG DisplayIdEnd(const UCHAR *ext)
 {
     // The section: version, payload length, product type, extension count, the data blocks, a checksum byte.
     ULONG end = 5 + ext[2];
     if (end >= EDID_OFFSET_CHECKSUM)
     {
-        return;
+        return 0;
     }
     // The section has a checksum of its own, from the version byte to the checksum byte.
     UCHAR sum = 0;
@@ -320,10 +321,12 @@ static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, VIOG
     {
         sum += ext[i];
     }
-    if (sum != 0)
-    {
-        return;
-    }
+    return sum == 0 ? end : 0;
+}
+
+static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, VIOGPU_DISP_MODE *preferred)
+{
+    ULONG end = DisplayIdEnd(ext);
     // A data block: tag, revision, payload length, payload.
     for (ULONG offset = 5; offset + 3 <= end;)
     {
@@ -400,6 +403,59 @@ void EdidSetChecksum(UCHAR *block)
     block[EDID_OFFSET_CHECKSUM] = (UCHAR)(0x100 - sum);
 }
 
+// The whole Hz of a timing of pixels x lines, blanking included, at clock Hz; 0 for an empty one.
+static ULONG RefreshRate(ULONGLONG clock, ULONG pixels, ULONG lines)
+{
+    ULONGLONG total = (ULONGLONG)pixels * lines;
+    return total == 0 ? 0 : (ULONG)((clock + total / 2) / total);
+}
+
+// The refresh rate of a DisplayID extension's preferred timing, or of its first one; 0 without a progressive timing.
+static ULONG DisplayIdRefreshRate(const UCHAR *ext)
+{
+    ULONG rate = 0;
+    ULONG end = DisplayIdEnd(ext);
+    for (ULONG offset = 5; offset + 3 <= end;)
+    {
+        // As ParseDisplayIdExtension.
+        UCHAR tag = ext[offset];
+        UCHAR revision = ext[offset + 1];
+        ULONG length = ext[offset + 2];
+        if (offset + 3 + length > end)
+        {
+            break;
+        }
+        if (tag == DISPLAYID_TYPE_I_TIMING || tag == DISPLAYID_TYPE_VII_TIMING)
+        {
+            ULONG size = DISPLAYID_TIMING_SIZE + (tag == DISPLAYID_TYPE_VII_TIMING ? (revision & 0x70) >> 4 : 0);
+            // The pixel clock minus 1, in units of 10 kHz in a Type I timing and 1 kHz in a Type VII one.
+            ULONG unit = tag == DISPLAYID_TYPE_I_TIMING ? 10000 : 1000;
+            for (ULONG t = offset + 3; t + size <= offset + 3 + length; t += size)
+            {
+                const UCHAR *timing = ext + t;
+                if (timing[3] & 0x10)
+                {
+                    continue;
+                }
+                // The active and blanking pixels, then lines, each minus 1.
+                ULONGLONG clock = ((ULONGLONG)(timing[0] | (timing[1] << 8) | (timing[2] << 16)) + 1) * unit;
+                ULONG pixels = (timing[4] | (timing[5] << 8)) + (timing[6] | (timing[7] << 8)) + 2;
+                ULONG lines = (timing[12] | (timing[13] << 8)) + (timing[14] | (timing[15] << 8)) + 2;
+                if ((revision & 0x07) < 2 && (timing[3] & 0x80))
+                {
+                    return RefreshRate(clock, pixels, lines);
+                }
+                if (rate == 0)
+                {
+                    rate = RefreshRate(clock, pixels, lines);
+                }
+            }
+        }
+        offset += 3 + length;
+    }
+    return rate;
+}
+
 ULONG EdidGetRefreshRate(const UCHAR *edid, ULONG size)
 {
     if (size < EDID_BLOCK_SIZE)
@@ -411,8 +467,19 @@ ULONG EdidGetRefreshRate(const UCHAR *edid, ULONG size)
     ULONG clock = timing[0] | (timing[1] << 8);
     ULONG pixels = (timing[2] | ((timing[4] & 0xF0) << 4)) + (timing[3] | ((timing[4] & 0x0F) << 8));
     ULONG lines = (timing[5] | ((timing[7] & 0xF0) << 4)) + (timing[6] | ((timing[7] & 0x0F) << 8));
-    ULONGLONG total = (ULONGLONG)pixels * lines;
-    return (clock == 0 || total == 0) ? 0 : (ULONG)((clock * 10000ULL + total / 2) / total);
+    if (clock != 0)
+    {
+        return RefreshRate(clock * 10000ULL, pixels, lines);
+    }
+    for (ULONG offset = EDID_BLOCK_SIZE; offset + EDID_BLOCK_SIZE <= size; offset += EDID_BLOCK_SIZE)
+    {
+        ULONG rate = edid[offset] == DISPLAYID_EXTENSION_TAG ? DisplayIdRefreshRate(edid + offset) : 0;
+        if (rate != 0)
+        {
+            return rate;
+        }
+    }
+    return 0;
 }
 
 ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred)

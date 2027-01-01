@@ -315,8 +315,8 @@ void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT y
 }
 
 // Builds pDisplay's modes from its EDID: 640x480 and 1024x768, the display's preferred mode, then the others the EDID
-// describes. The refresh rate is that of the EDID's first detailed timing, where QEMU puts the one its display backend
-// asks for.
+// describes. The refresh rate is that of the EDID's first detailed timing (EdidGetRefreshRate), where QEMU puts the one
+// its display backend asks for.
 void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
 {
     PAGED_CODE();
