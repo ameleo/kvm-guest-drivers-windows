@@ -58,6 +58,9 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_CMD_GET_CAPSET_INFO,
     VIRTIO_GPU_CMD_GET_CAPSET,
     VIRTIO_GPU_CMD_GET_EDID,
+    VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+    VIRTIO_GPU_CMD_SET_SCANOUT_BLOB,
 
     /* 3d commands */
     VIRTIO_GPU_CMD_CTX_CREATE = 0x0200,
@@ -222,6 +225,40 @@ typedef struct virtio_gpu_resource_detach_backing
 } GPU_RES_DETACH_BACKING, *PGPU_RES_DETACH_BACKING;
 #pragma pack()
 
+/* VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, followed by nr_entries memory entries */
+#define VIRTIO_GPU_BLOB_MEM_GUEST          0x0001
+#define VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE  0x0001
+#define VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE 0x0002
+#pragma pack(1)
+typedef struct virtio_gpu_resource_create_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG blob_mem;
+    ULONG blob_flags;
+    ULONG nr_entries;
+    ULONGLONG blob_id;
+    ULONGLONG size;
+} GPU_RES_CREATE_BLOB, *PGPU_RES_CREATE_BLOB;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_SET_SCANOUT_BLOB */
+#pragma pack(1)
+typedef struct virtio_gpu_set_scanout_blob
+{
+    GPU_CTRL_HDR hdr;
+    GPU_RECT r;
+    ULONG scanout_id;
+    ULONG resource_id;
+    ULONG width;
+    ULONG height;
+    ULONG format;
+    ULONG padding;
+    ULONG strides[4];
+    ULONG offsets[4];
+} GPU_SET_SCANOUT_BLOB, *PGPU_SET_SCANOUT_BLOB;
+#pragma pack()
+
 /* VIRTIO_GPU_RESP_OK_DISPLAY_INFO */
 #define VIRTIO_GPU_MAX_SCANOUTS 16
 #pragma pack(1)
@@ -307,8 +344,9 @@ typedef struct virtio_gpu_config
 #define VIRTIO_GPU_F_CURSOR_SIZE 6
 #pragma pack()
 
-#define VIRTIO_GPU_F_VIRGL 0
-#define VIRTIO_GPU_F_EDID  1
+#define VIRTIO_GPU_F_VIRGL         0
+#define VIRTIO_GPU_F_EDID          1
+#define VIRTIO_GPU_F_RESOURCE_BLOB 3
 
 /* The causes the ISR records for the DPC (m_PendingWorks): the driver's own, not bits of the ISR status register. */
 #define ISR_REASON_DISPLAY 1

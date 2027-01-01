@@ -65,6 +65,7 @@ VioGpuDisplayController::VioGpuDisplayController(void)
     RtlZeroMemory(m_Listeners, sizeof(m_Listeners));
     m_ListenerCount = 0;
     ExInitializeResourceLite(&m_Lock);
+    KeInitializeGuardedMutex(&m_FlipMutex);
 }
 
 VioGpuDisplayController::~VioGpuDisplayController(void)
@@ -513,6 +514,18 @@ NTSTATUS VioGpuDisplayController::ShowFrameBuffer(VioGpuObj *pObj, UINT ScanoutI
 {
     PAGED_CODE();
 
+    if (pObj->IsBlob())
+    {
+        // The host reads the guest's pages: there is nothing to send.
+        return m_pAdapter->GetCommands()->SetScanoutBlob(ScanoutId,
+                                                         pObj->NextBlobId(),
+                                                         ColorFormat(VIOGPU_FRAMEBUFFER_FORMAT),
+                                                         Width,
+                                                         Height,
+                                                         pObj->GetStride(),
+                                                         TRUE);
+    }
+
     // Waited for: QEMU's SET_SCANOUT fails for a resource the device did not create, and up to QEMU 11.1, on its 2D
     // device, for one it did not back.
     NTSTATUS status = m_pAdapter->GetCommands()->SetScanout(ScanoutId, pObj->GetId(), Width, Height, 0, 0, TRUE);
@@ -539,7 +552,9 @@ NTSTATUS VioGpuDisplayController::ShowFrameBuffer(VioGpuObj *pObj, UINT ScanoutI
 
 // Makes a Width x Height frame buffer for a source and shows it on a scanout. *ppObj receives it; on failure what was
 // made of it is released. BAR 0 backs source 0's when the driver is told to use it and it holds the mode: the BAR
-// holds one frame buffer. System memory backs the others, and source 0's when the BAR cannot be mapped.
+// holds one frame buffer. System memory backs the others, and source 0's when the BAR cannot be mapped. A host that
+// takes blob resources shows the guest's pages themselves. It may still refuse a frame buffer, without a shared memory
+// backend or for its size: that one is then made the other way, which copies each picture.
 NTSTATUS VioGpuDisplayController::CreateFrameBuffer(UINT SourceId,
                                                     UINT ScanoutId,
                                                     ULONG Width,
@@ -558,7 +573,31 @@ NTSTATUS VioGpuDisplayController::CreateFrameBuffer(UINT SourceId,
     UINT size = Width * 4 * Height;
     UINT format = ColorFormat(VIOGPU_FRAMEBUFFER_FORMAT);
     VioGpuObj *pObj = NULL;
-    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status;
+    if (m_pAdapter->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB))
+    {
+        status = m_pAdapter->GetResources()->CreateBlob(Width, Height, &pObj);
+        if (NT_SUCCESS(status))
+        {
+            status = ShowFrameBuffer(pObj, ScanoutId, Width, Height);
+            if (NT_SUCCESS(status))
+            {
+                *ppObj = pObj;
+                return STATUS_SUCCESS;
+            }
+            TurnOffScanout(ScanoutId);
+            m_pAdapter->GetResources()->Release(pObj);
+            pObj = NULL;
+        }
+        DbgPrint(TRACE_LEVEL_WARNING,
+                 ("%s scanout %d: no blob for %dx%d (0x%x), each picture is copied to the host\n",
+                  __FUNCTION__,
+                  ScanoutId,
+                  Width,
+                  Height,
+                  status));
+    }
+    status = STATUS_INSUFFICIENT_RESOURCES;
     PHYSICAL_ADDRESS bar = m_pAdapter->GetPciResources()->GetPciBar(0)->GetPA();
     if (SourceId == 0 && m_pAdapter->GetVioGpu()->IsUsePhysicalMemory() && bar.QuadPart != 0 &&
         size <= m_pAdapter->GetPciResources()->GetPciBar(0)->GetSize())
@@ -598,7 +637,10 @@ NTSTATUS VioGpuDisplayController::TurnOffScanout(UINT ScanoutId)
 {
     PAGED_CODE();
 
-    NTSTATUS status = m_pAdapter->GetCommands()->SetScanout(ScanoutId, 0, 0, 0, 0, 0, TRUE);
+    VioGpuCommands *pCommands = m_pAdapter->GetCommands();
+    NTSTATUS status = m_pAdapter->HasFeature(VIRTIO_GPU_F_RESOURCE_BLOB)
+                          ? pCommands->SetScanoutBlob(ScanoutId, 0, 0, 0, 0, 0, TRUE)
+                          : pCommands->SetScanout(ScanoutId, 0, 0, 0, 0, 0, TRUE);
     m_Scanouts[ScanoutId].OffPending = !NT_SUCCESS(status);
     if (!NT_SUCCESS(status))
     {
@@ -745,6 +787,7 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
               Height));
 
     VioGpuSource *pSource = &m_Sources[SourceId];
+    KeAcquireGuardedMutex(&m_FlipMutex);
     LockExclusive();
     VioGpuObj *pObj = pSource->pFrameBuffer;
     UINT OldScanoutId = pSource->ScanoutId;
@@ -866,6 +909,7 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
     }
     pSource->Changing = FALSE;
     Unlock();
+    KeReleaseGuardedMutex(&m_FlipMutex);
 
     for (UINT i = 0; i < m_ListenerCount; ++i)
     {
@@ -1009,6 +1053,7 @@ void VioGpuDisplayController::Close(void)
 {
     PAGED_CODE();
 
+    KeAcquireGuardedMutex(&m_FlipMutex);
     for (UINT SourceId = 0; SourceId < GetSourceCount(); ++SourceId)
     {
         VioGpuSource *pSource = &m_Sources[SourceId];
@@ -1029,6 +1074,37 @@ void VioGpuDisplayController::Close(void)
         pSource->ShownOn = D3DDDI_ID_UNINITIALIZED;
         Unlock();
     }
+    KeReleaseGuardedMutex(&m_FlipMutex);
+}
+
+// Has the host show what a source's blob frame buffer holds now, by showing its other resource, which has the same
+// pages. There is no TRANSFER_TO_HOST_2D, which a blob resource does not need, and no RESOURCE_FLUSH, which makes the
+// host's displays copy the picture. Nothing is sent when a commit took the frame buffer or its scanout meanwhile.
+void VioGpuDisplayController::FlipBlob(UINT SourceId)
+{
+    PAGED_CODE();
+
+    VioGpuSource *pSource = &m_Sources[SourceId];
+    KeAcquireGuardedMutex(&m_FlipMutex);
+    LockShared();
+    VioGpuObj *pObj = pSource->pFrameBuffer;
+    UINT ScanoutId = pSource->ShownOn;
+    BOOLEAN shown = pObj != NULL && pObj->IsBlob() && !pSource->Changing && ScanoutId < GetScanoutCount();
+    UINT resid = shown ? pObj->NextBlobId() : 0;
+    UINT stride = shown ? pObj->GetStride() : 0;
+    ULONG Width = pSource->Width;
+    ULONG Height = pSource->Height;
+    Unlock();
+    if (shown)
+    {
+        m_pAdapter->GetCommands()->SetScanoutBlob(ScanoutId,
+                                                  resid,
+                                                  ColorFormat(VIOGPU_FRAMEBUFFER_FORMAT),
+                                                  Width,
+                                                  Height,
+                                                  stride);
+    }
+    KeReleaseGuardedMutex(&m_FlipMutex);
 }
 
 // Copies the moved and dirty rectangles of a present into the source's frame buffer, and has the host take the part of
@@ -1063,7 +1139,8 @@ NTSTATUS VioGpuDisplayController::Present(UINT SourceId, _In_ CONST DXGKARG_PRES
 
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation = pPresent->Flags.Rotate ? pSource->Rotation : D3DKMDT_VPPR_IDENTITY;
     UINT DstBitPerPixel = BPPFromPixelFormat(VIOGPU_FRAMEBUFFER_FORMAT);
-    ULONG Pitch = pSource->Width * DstBitPerPixel / BITS_PER_BYTE;
+    ULONG Pitch = pSource->pFrameBuffer->GetStride();
+    BOOLEAN blob = pSource->pFrameBuffer->IsBlob();
     BLT_INFO SrcBltInfo = {0};
     BLT_INFO DstBltInfo = {0};
     RECT updrect = {0};
@@ -1157,6 +1234,11 @@ NTSTATUS VioGpuDisplayController::Present(UINT SourceId, _In_ CONST DXGKARG_PRES
     {
         m_pAdapter->PresentPending(SourceId);
     }
+    if (blob)
+    {
+        FlipBlob(SourceId);
+        return STATUS_SUCCESS;
+    }
     m_pAdapter->GetCommands()->TransferToHost2D(resid,
                                                 offset,
                                                 updrect.right - updrect.left,
@@ -1191,9 +1273,15 @@ void VioGpuDisplayController::BlackOut(UINT SourceId)
     UINT resid = pSource->pFrameBuffer->GetId();
     ULONG Width = pSource->Width;
     ULONG Height = pSource->Height;
-    ULONG Pitch = Width * BPPFromPixelFormat(VIOGPU_FRAMEBUFFER_FORMAT) / BITS_PER_BYTE;
-    RtlZeroMemory(pSource->pFrameBuffer->GetVirtualAddress(), (ULONGLONG)Height * Pitch);
+    BOOLEAN blob = pSource->pFrameBuffer->IsBlob();
+    RtlZeroMemory(pSource->pFrameBuffer->GetVirtualAddress(),
+                  (ULONGLONG)Height * pSource->pFrameBuffer->GetStride());
     Unlock();
+    if (blob)
+    {
+        FlipBlob(SourceId);
+        return;
+    }
     // After the lock, as a present's (Present).
     m_pAdapter->GetCommands()->TransferToHost2D(resid, 0UL, Width, Height, 0, 0);
     m_pAdapter->GetCommands()->ResourceFlush(resid, Width, Height, 0, 0);

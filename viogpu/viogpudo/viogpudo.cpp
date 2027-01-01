@@ -2785,6 +2785,12 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit(void)
         AckFeature(VIRTIO_RING_F_INDIRECT_DESC);
         // GET_EDID may be sent only once the feature is negotiated.
         AckFeature(VIRTIO_GPU_F_EDID);
+        // Frame buffers shown from the guest's pages. Not with virgl: QEMU's device then only shows blob resources that
+        // virglrenderer made, and refuses these.
+        if (!virtio_is_feature_enabled(m_u64HostFeatures, VIRTIO_GPU_F_VIRGL))
+        {
+            AckFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
+        }
         // Its bit is not assigned yet: negotiated only when the registry asks for larger cursors.
         if (m_pVioGpuDod->GetMaxCursorSizeSetting() > POINTER_SIZE)
         {

@@ -963,8 +963,8 @@ VioGpuMemSegment::~VioGpuMemSegment(void)
 // Allocates size bytes, rounded up to whole chunks, or maps them, rounded up to whole pages, from *pPAddr when that is
 // not 0. Allocated memory comes in physically contiguous chunks: 2 MiB when memory allows, else 64 KiB, else single
 // pages, a chunk being no larger than the allocation. The scatter-gather list, one element per contiguous run, stays
-// short: a frame buffer is attached whole, in one ATTACH_BACKING.
-BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr)
+// short: a frame buffer is attached whole, in one ATTACH_BACKING. Cache is how allocated memory is mapped.
+BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr, _In_ MEMORY_CACHING_TYPE Cache)
 {
     PAGED_CODE();
 
@@ -1029,7 +1029,7 @@ BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr
             flags |= MM_ALLOCATE_FAST_LARGE_PAGES;
         }
 #endif
-        m_pMdl = MmAllocatePagesForMdlEx(low, high, skip, total, MmCached, flags);
+        m_pMdl = MmAllocatePagesForMdlEx(low, high, skip, total, Cache, flags);
         if (m_pMdl != NULL && MmGetMdlByteCount(m_pMdl) != total)
         {
             MmFreePagesFromMdl(m_pMdl);
@@ -1050,7 +1050,7 @@ BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr
     m_Size = MmGetMdlByteCount(m_pMdl);
     m_pVAddr = MmMapLockedPagesSpecifyCache(m_pMdl,
                                             KernelMode,
-                                            MmCached,
+                                            Cache,
                                             NULL,
                                             FALSE,
                                             NormalPagePriority | MdlMappingNoExecute);
@@ -1147,6 +1147,9 @@ VioGpuObj::VioGpuObj(void)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
     m_uiHwRes = 0;
+    m_Stride = 0;
+    RtlZeroMemory(m_BlobIds, sizeof(m_BlobIds));
+    m_Flips = 0;
     m_pNextReleased = NULL;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -1162,14 +1165,14 @@ VioGpuObj::~VioGpuObj(void)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
 
-BOOLEAN VioGpuObj::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pBar)
+BOOLEAN VioGpuObj::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pBar, _In_ MEMORY_CACHING_TYPE Cache)
 {
     PAGED_CODE();
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s requested size = %d\n", __FUNCTION__, size));
 
     ASSERT(size);
-    return m_Segment.Init(size, pBar);
+    return m_Segment.Init(size, pBar, Cache);
 }
 
 PAGED_CODE_SEG_END

@@ -253,6 +253,54 @@ NTSTATUS VioGpuCommands::TransferToHost2D(UINT res_id, ULONG offset, UINT width,
     return Send(m_pCtrl, vbuf);
 }
 
+// Gives a command the guest pages that sgl lists as its payload, an entry per run. Without memory for it the command's
+// buffer is released.
+BOOLEAN VioGpuCommands::AddMemEntries(PGPU_VBUFFER buf, PSCATTER_GATHER_LIST sgl)
+{
+    PAGED_CODE();
+
+    UINT nents = sgl->NumberOfElements;
+    PGPU_MEM_ENTRY ents = (PGPU_MEM_ENTRY)m_pCtrl->AllocPayload(buf, sizeof(*ents) * nents);
+    if (ents == NULL)
+    {
+        DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s no memory for %u entries\n", __FUNCTION__, nents));
+        m_pCtrl->ReleaseBuffer(buf);
+        return FALSE;
+    }
+    for (UINT i = 0; i < nents; i++)
+    {
+        ents[i].addr = sgl->Elements[i].Address.QuadPart;
+        ents[i].length = sgl->Elements[i].Length;
+        ents[i].padding = 0;
+    }
+    return TRUE;
+}
+
+// Makes a blob resource of size bytes out of the guest pages that sgl lists: the host shows them where they are, and
+// nothing is copied to it. The host may refuse, as QEMU does without a shared memory backend or for more bytes than
+// its udmabuf takes: only an answer tells.
+NTSTATUS VioGpuCommands::ResourceCreateBlob(UINT res_id, PSCATTER_GATHER_LIST sgl, ULONGLONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    PGPU_RES_CREATE_BLOB cmd = (PGPU_RES_CREATE_BLOB)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL || !AddMemEntries(vbuf, sgl))
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
+    cmd->resource_id = res_id;
+    cmd->blob_mem = VIRTIO_GPU_BLOB_MEM_GUEST;
+    cmd->blob_flags = VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE | VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE;
+    cmd->nr_entries = sgl->NumberOfElements;
+    cmd->size = size;
+
+    return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
+}
+
 // Backs a resource with the guest pages that sgl lists.
 NTSTATUS VioGpuCommands::ResourceAttachBacking(UINT res_id, PSCATTER_GATHER_LIST sgl)
 {
@@ -262,32 +310,16 @@ NTSTATUS VioGpuCommands::ResourceAttachBacking(UINT res_id, PSCATTER_GATHER_LIST
 
     PGPU_RES_ATTACH_BACKING cmd;
     PGPU_VBUFFER vbuf;
-    PGPU_MEM_ENTRY ents;
-    UINT nents = sgl->NumberOfElements;
     cmd = (PGPU_RES_ATTACH_BACKING)AllocCmd(&vbuf, sizeof(*cmd));
-    if (cmd == NULL)
+    if (cmd == NULL || !AddMemEntries(vbuf, sgl))
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ents = (PGPU_MEM_ENTRY)m_pCtrl->AllocPayload(vbuf, sizeof(*ents) * nents);
-    if (ents == NULL)
-    {
-        DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s no memory for %u entries\n", __FUNCTION__, nents));
-        m_pCtrl->ReleaseBuffer(vbuf);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
     cmd->resource_id = res_id;
-    cmd->nr_entries = nents;
-
-    for (UINT i = 0; i < nents; i++)
-    {
-        ents[i].addr = sgl->Elements[i].Address.QuadPart;
-        ents[i].length = sgl->Elements[i].Length;
-        ents[i].padding = 0;
-    }
+    cmd->nr_entries = sgl->NumberOfElements;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 
@@ -297,7 +329,8 @@ NTSTATUS VioGpuCommands::ResourceAttachBacking(UINT res_id, PSCATTER_GATHER_LIST
 
 PAGED_CODE_SEG_END
 
-NTSTATUS VioGpuCommands::ResourceUnref(UINT res_id)
+// With wait, fenced, and returns once the device has answered: it has let go of the pages of a blob resource then.
+NTSTATUS VioGpuCommands::ResourceUnref(UINT res_id, BOOLEAN wait)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
@@ -315,7 +348,7 @@ NTSTATUS VioGpuCommands::ResourceUnref(UINT res_id)
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 
-    return Send(m_pCtrl, vbuf);
+    return wait ? SendAndWait(m_pCtrl, vbuf, VIOGPU_SEND_FENCE, NULL, 0) : Send(m_pCtrl, vbuf);
 }
 
 NTSTATUS VioGpuCommands::ResourceDetachBacking(UINT res_id)
@@ -394,6 +427,36 @@ NTSTATUS VioGpuCommands::SetScanout(UINT scan_id, UINT res_id, UINT width, UINT 
     cmd->r.y = y;
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+
+    return wait ? SendAndWait(m_pCtrl, vbuf, 0, NULL, 0) : Send(m_pCtrl, vbuf);
+}
+
+// Shows a blob resource on a scanout, or none for resource 0: its first width x height pixels, in rows of stride bytes.
+NTSTATUS VioGpuCommands::SetScanoutBlob(UINT scan_id,
+                                        UINT res_id,
+                                        UINT format,
+                                        UINT width,
+                                        UINT height,
+                                        UINT stride,
+                                        BOOLEAN wait)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_SET_SCANOUT_BLOB cmd = (PGPU_SET_SCANOUT_BLOB)AllocCmd(&vbuf, sizeof(*cmd));
+    if (cmd == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(cmd, sizeof(*cmd));
+
+    cmd->hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
+    cmd->r.width = width;
+    cmd->r.height = height;
+    cmd->scanout_id = scan_id;
+    cmd->resource_id = res_id;
+    cmd->width = width;
+    cmd->height = height;
+    cmd->format = format;
+    cmd->strides[0] = stride;
 
     return wait ? SendAndWait(m_pCtrl, vbuf, 0, NULL, 0) : Send(m_pCtrl, vbuf);
 }

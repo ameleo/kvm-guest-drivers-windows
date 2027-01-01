@@ -132,7 +132,7 @@ class VioGpuMemSegment
     {
         return m_pSGList;
     }
-    BOOLEAN Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr);
+    BOOLEAN Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr, _In_ MEMORY_CACHING_TYPE Cache = MmCached);
 
   private:
     void Close(void);
@@ -174,6 +174,21 @@ class VioGpuObj
     {
         return m_Segment.GetVirtualAddress();
     }
+    // The bytes from a row to the next.
+    UINT GetStride(void)
+    {
+        return m_Stride;
+    }
+    BOOLEAN IsBlob(void)
+    {
+        return m_BlobIds[1] != 0;
+    }
+    // The blob resource to show next. Two lie over the same pages, and each picture goes out as a change from one to
+    // the other, which the host's displays take as a new picture without a copy.
+    UINT NextBlobId(void)
+    {
+        return m_BlobIds[InterlockedIncrement(&m_Flips) & 1];
+    }
 
   private:
     VioGpuObj(void);
@@ -185,7 +200,7 @@ class VioGpuObj
         m_uiHwRes = id;
     }
     // Allocates size bytes of backing, or maps them from the start of the BAR at *pBar when that is not 0.
-    BOOLEAN Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pBar);
+    BOOLEAN Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pBar, _In_ MEMORY_CACHING_TYPE Cache = MmCached);
     // The next object on the resource manager's list of objects whose pages wait for the device reset.
     VioGpuObj *GetNextReleased(void)
     {
@@ -198,6 +213,10 @@ class VioGpuObj
 
   private:
     UINT m_uiHwRes;
+    UINT m_Stride;
+    // The two resources of a blob object, the first being m_uiHwRes; 0 for none.
+    UINT m_BlobIds[2];
+    volatile LONG m_Flips;
     VioGpuMemSegment m_Segment;
     VioGpuObj *m_pNextReleased;
 };

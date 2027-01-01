@@ -224,6 +224,7 @@ class VioGpuDisplayController : public VioGpuComponent
     BOOLEAN RetryTurnOffs(void);
     void ReleaseFrameBuffer(VioGpuObj *pObj, UINT SourceId, UINT ShownOn);
     NTSTATUS CommitSource(UINT SourceId, _In_ CONST VIOGPU_SOURCE_STATE *pState);
+    void FlipBlob(UINT SourceId);
 
   private:
     VioGpuAdapter *m_pAdapter;
@@ -232,6 +233,10 @@ class VioGpuDisplayController : public VioGpuComponent
     // before Start; read without the lock, as Start writes it before anything reads it.
     UINT m_Count;
     ERESOURCE m_Lock;
+    // Held to show a blob frame buffer again (FlipBlob), and by a commit from its first host command until it has
+    // published what they made. Each picture of a blob frame buffer names its scanout: one sent late would bring a
+    // frame buffer back on a scanout that has been turned off or given to another source. Taken before the display lock.
+    KGUARDED_MUTEX m_FlipMutex;
     VioGpuScanout m_Scanouts[MAX_CHILDREN];
     VioGpuSource m_Sources[MAX_VIEWS];
     // The last generation given to a display (NextGeneration), under the lock.

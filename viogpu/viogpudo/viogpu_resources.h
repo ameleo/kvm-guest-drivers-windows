@@ -46,11 +46,14 @@ class VioGpuResources
         m_Idr.Init(1);
     }
     NTSTATUS Create(UINT size, PPHYSICAL_ADDRESS pBar, UINT format, UINT Width, UINT Height, VioGpuObj **ppObj);
+    NTSTATUS CreateBlob(UINT Width, UINT Height, VioGpuObj **ppObj);
     void Release(VioGpuObj *pObj);
     void Park(VioGpuObj *pObj);
     void FreeReleased(void);
 
   private:
+    NTSTATUS ReleaseOnHost(VioGpuObj *pObj);
+
     VioGpuCommands *m_pCommands;
     VioGpuIdr m_Idr;
     // Objects whose release got no answer: their pages wait for the device reset (FreeReleased).

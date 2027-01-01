@@ -64,13 +64,21 @@ class VioGpuCommands
     NTSTATUS GetDisplayInfo(PGPU_RESP_DISP_INFO info, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
     NTSTATUS GetEdid(UINT id, PGPU_RESP_EDID edid, PVIOGPU_COMPLETE late = NULL, PVOID ctx = NULL);
     NTSTATUS ResourceCreate2D(UINT res_id, UINT format, UINT width, UINT height);
-    NTSTATUS ResourceUnref(UINT id);
+    NTSTATUS ResourceUnref(UINT id, BOOLEAN wait = FALSE);
     NTSTATUS SetScanout(UINT scan_id, UINT res_id, UINT width, UINT height, UINT x, UINT y, BOOLEAN wait = FALSE);
     NTSTATUS ResourceFlush(UINT res_id, UINT width, UINT height, UINT x, UINT y);
     NTSTATUS TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y);
     NTSTATUS TransferToHost2DAndWait(UINT res_id, UINT width, UINT height, PVIOGPU_COMPLETE late, PVOID ctx);
     NTSTATUS ResourceAttachBacking(UINT res_id, PSCATTER_GATHER_LIST sgl);
     NTSTATUS ResourceDetachBacking(UINT id);
+    NTSTATUS ResourceCreateBlob(UINT res_id, PSCATTER_GATHER_LIST sgl, ULONGLONG size);
+    NTSTATUS SetScanoutBlob(UINT scan_id,
+                            UINT res_id,
+                            UINT format,
+                            UINT width,
+                            UINT height,
+                            UINT stride,
+                            BOOLEAN wait = FALSE);
 
     // The cursor ring.
     NTSTATUS UpdateCursor(UINT scanout, UINT res_id, INT x, INT y, UINT hot_x, UINT hot_y);
@@ -97,6 +105,7 @@ class VioGpuCommands
     PVOID AllocCmd(PGPU_VBUFFER *buf, int sz);
     PVOID AllocCmdResp(PGPU_VBUFFER *buf, int cmd_sz, int resp_sz, u32 resp_type);
     PVOID AllocCursor(PGPU_VBUFFER *buf);
+    BOOLEAN AddMemEntries(PGPU_VBUFFER buf, PSCATTER_GATHER_LIST sgl);
     // Every command goes to its ring through one of these, with the deadline the commands are bound to.
     NTSTATUS Send(_In_ VioGpuQueue *pQueue, PGPU_VBUFFER buf)
     {
