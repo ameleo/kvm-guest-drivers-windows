@@ -81,6 +81,14 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
         return;
     }
     ExAcquireFastMutex(&m_Lock);
+    UpdateLocked(pUpdate);
+    ExReleaseFastMutex(&m_Lock);
+}
+
+void VioGpuPagingSpace::UpdateLocked(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate)
+{
+    PAGED_CODE();
+
     TABLE *pTable = NULL;
     for (UINT i = 0; i < pUpdate->NumPageTableEntries; i++)
     {
@@ -101,7 +109,7 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
             if (pTable == NULL)
             {
                 DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s no memory\n", __FUNCTION__));
-                break;
+                return;
             }
             RtlZeroMemory(pTable, sizeof(*pTable));
             pTable->Number = Number >> TABLE_BITS;
@@ -111,7 +119,6 @@ void VioGpuPagingSpace::Update(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE
         *pTo = *pFrom;
         pTo->Valid = IsValid;
     }
-    ExReleaseFastMutex(&m_Lock);
 }
 
 _Use_decl_annotations_

@@ -65,6 +65,7 @@ class VioGpuPagingSpace
     };
     // Under the lock. NULL when there is none.
     TABLE *Find(ULONGLONG Number);
+    void UpdateLocked(_In_ CONST DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *pUpdate);
 
     FAST_MUTEX m_Lock;
     LIST_ENTRY m_Tables;

@@ -298,66 +298,22 @@ void VioGpuEngine::StartOnHost(_In_ JOB *pJob)
     }
 }
 
-void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
+// Copies the rectangles, whose first row is FirstRow of the destination, from where that row is at pSource.
+static ULONGLONG CopyRects(_In_ CONST VIOGPU_COPY_COMMAND *pCopy,
+                           LONG FirstRow,
+                           _In_ CONST UCHAR *pSource,
+                           SIZE_T SourcePitch,
+                           _Inout_ UCHAR *pDestination,
+                           SIZE_T DestinationPitch)
 {
     PAGED_CODE();
 
-    RECT All = {MAXLONG, MAXLONG, 0, 0};
-    for (UINT i = 0; i < pCopy->RectCount; i++)
-    {
-        CONST RECT *pRect = &pCopy->Rects[i];
-        All.left = min(All.left, pRect->left);
-        All.top = min(All.top, pRect->top);
-        All.right = max(All.right, pRect->right);
-        All.bottom = max(All.bottom, pRect->bottom);
-    }
-    if (pCopy->RectCount == 0)
-    {
-        return;
-    }
-
-    LARGE_INTEGER Frequency;
-    LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
-    // Before the memory of a program, whose lock CloseRows gives back.
-    UCHAR *pDestination = (UCHAR *)pCopy->pDestination->Map();
-    BOOLEAN IsSurface = pCopy->pSource->IsSurface();
-    VIOGPU_MEMORY *pMemory = pCopy->pSource->GetMemory();
-    VIOGPU_ROWS Rows = {};
-    // The row that pSource is at, and how far the next one is.
-    LONG FirstRow = IsSurface ? 0 : All.top + pCopy->OffsetY;
-    SIZE_T SourcePitch = IsSurface ? pCopy->pSource->GetSurface()->Pitch : pMemory->Picture.Stride;
-    CONST UCHAR *pSource = NULL;
-    if (IsSurface)
-    {
-        pSource = (CONST UCHAR *)pCopy->pSource->Map();
-    }
-    else if (pDestination != NULL &&
-             NT_SUCCESS(m_pAdapter->GetHost3D()->OpenRows(pMemory,
-                                                          (UINT)FirstRow,
-                                                          (UINT)(All.bottom - All.top),
-                                                          &Rows)))
-    {
-        pSource = Rows.pPixels;
-    }
-    if (pSource == NULL || pDestination == NULL)
-    {
-        DbgPrint(TRACE_LEVEL_ERROR,
-                 ("3D: %s not done: source %p at %p, destination %p at %p\n",
-                  __FUNCTION__,
-                  pCopy->pSource,
-                  pSource,
-                  pCopy->pDestination,
-                  pDestination));
-        return;
-    }
-
-    SIZE_T DestinationPitch = pCopy->pDestination->GetSurface()->Pitch;
     ULONGLONG Bytes = 0;
     for (UINT i = 0; i < pCopy->RectCount; i++)
     {
         CONST RECT *pRect = &pCopy->Rects[i];
         SIZE_T Width = (SIZE_T)(pRect->right - pRect->left) * SURFACE_BYTES_PER_PIXEL;
-        CONST UCHAR *pFrom = pSource + (SIZE_T)(pRect->top + pCopy->OffsetY - FirstRow) * SourcePitch +
+        CONST UCHAR *pFrom = pSource + (SIZE_T)(pRect->top - FirstRow) * SourcePitch +
                              (SIZE_T)(pRect->left + pCopy->OffsetX) * SURFACE_BYTES_PER_PIXEL;
         UCHAR *pTo = pDestination + (SIZE_T)pRect->top * DestinationPitch +
                      (SIZE_T)pRect->left * SURFACE_BYTES_PER_PIXEL;
@@ -369,13 +325,70 @@ void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
             Bytes += Width;
         }
     }
-    if (!IsSurface)
+    return Bytes;
+}
+
+void VioGpuEngine::Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy)
+{
+    PAGED_CODE();
+
+    if (pCopy->RectCount == 0)
     {
-        m_pAdapter->GetHost3D()->CloseRows(pMemory, &Rows);
+        return;
+    }
+    RECT All = {MAXLONG, MAXLONG, 0, 0};
+    for (UINT i = 0; i < pCopy->RectCount; i++)
+    {
+        CONST RECT *pRect = &pCopy->Rects[i];
+        All.left = min(All.left, pRect->left);
+        All.top = min(All.top, pRect->top);
+        All.right = max(All.right, pRect->right);
+        All.bottom = max(All.bottom, pRect->bottom);
+    }
+
+    LARGE_INTEGER Frequency;
+    LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
+    LONG SourceRow = All.top + pCopy->OffsetY;
+    SIZE_T Pitch = pCopy->pDestination->GetSurface()->Pitch;
+    UCHAR *pDestination = (UCHAR *)pCopy->pDestination->Map();
+    ULONGLONG Bytes = 0;
+    CONST char *pFromWhat = "a surface";
+    if (pDestination != NULL && pCopy->pSource->IsSurface())
+    {
+        SIZE_T SourcePitch = pCopy->pSource->GetSurface()->Pitch;
+        CONST UCHAR *pSource = (CONST UCHAR *)pCopy->pSource->Map();
+        if (pSource != NULL)
+        {
+            pSource += (SIZE_T)SourceRow * SourcePitch;
+            Bytes = CopyRects(pCopy, All.top, pSource, SourcePitch, pDestination, Pitch);
+        }
+    }
+    else if (pDestination != NULL)
+    {
+        // The image of a program, whose memory stays where it is from OpenRows to CloseRows.
+        VIOGPU_MEMORY *pMemory = pCopy->pSource->GetMemory();
+        pFromWhat = pMemory->Cache == MmCached ? "a program" : "uncached memory";
+        VIOGPU_ROWS Rows;
+        VioGpuHost3D *pHost = m_pAdapter->GetHost3D();
+        if (NT_SUCCESS(pHost->OpenRows(pMemory, (UINT)SourceRow, (UINT)(All.bottom - All.top), &Rows)))
+        {
+            Bytes = CopyRects(pCopy, All.top, Rows.pPixels, pMemory->Picture.Stride, pDestination, Pitch);
+            pHost->CloseRows(pMemory, &Rows);
+        }
+    }
+    if (Bytes == 0)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("3D: %s not done: from %s, source %p, destination %p at %p\n",
+                  __FUNCTION__,
+                  pFromWhat,
+                  pCopy->pSource,
+                  pCopy->pDestination,
+                  pDestination));
+        return;
     }
     LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
     m_pAdapter->GetScreen()->Changed(pCopy->pDestination->GetAddress(), &All);
-    CONST char *pFromWhat = IsSurface ? "a surface" : pMemory->Cache == MmCached ? "a program" : "uncached memory";
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s from %s, %u rectangles, %I64u bytes, %I64d us\n",
               __FUNCTION__,
@@ -419,6 +432,8 @@ void VioGpuEngine::Release(_In_ JOB *pJob)
 // The queue of commands runs it at the latest when the device closes, before the engine stops.
 void VioGpuEngine::HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status)
 {
+    // What StartOnHost gave.
+    _Analysis_assume_(Context != NULL);
     JOB *pJob = reinterpret_cast<JOB *>(Context);
     VioGpuEngine *pThis = pJob->pEngine;
     pJob->HostStatus = Status;
@@ -514,19 +529,17 @@ NTSTATUS VioGpuEngine::SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice,
     // The context stays as it is from its creation to the end of the device, which waits for its submissions.
     pJob->ContextId = pDevice->ContextId;
     pJob->Epoch = pDevice->Epoch;
+    pJob->Refused = TRUE;
     if (pCommand != NULL && pJob->ContextId != 0 && m_pAdapter->GetHost3D()->IsThere(pJob->Epoch))
     {
         pJob->pCommands = new (NonPagedPoolNx) UCHAR[pCommand->Size];
-    }
-    if (pJob->pCommands != NULL)
-    {
-        pJob->CommandSize = pCommand->Size;
-        pJob->Ring = (pCommand->Flags & VIOGPU_EXECBUF_RING_IDX) ? (INT)pCommand->RingIdx : -1;
-        RtlCopyMemory(pJob->pCommands, pCommand + 1, pCommand->Size);
-    }
-    else
-    {
-        pJob->Refused = TRUE;
+        if (pJob->pCommands != NULL)
+        {
+            pJob->CommandSize = pCommand->Size;
+            pJob->Ring = (pCommand->Flags & VIOGPU_EXECBUF_RING_IDX) ? (INT)pCommand->RingIdx : -1;
+            RtlCopyMemory(pJob->pCommands, pCommand + 1, pCommand->Size);
+            pJob->Refused = FALSE;
+        }
     }
     BOOLEAN Refused = pJob->Refused;
     DbgPrint(Refused ? TRACE_LEVEL_ERROR : TRACE_LEVEL_WARNING,
@@ -764,6 +777,8 @@ void VioGpuEngine::Notify(_In_ CONST JOB *pJob)
 
 BOOLEAN VioGpuEngine::NotifyAtInterruptLevel(_In_opt_ PVOID Context)
 {
+    // What Notify gave.
+    _Analysis_assume_(Context != NULL);
     CONST NOTIFICATION *pNotification = reinterpret_cast<CONST NOTIFICATION *>(Context);
     VioGpuEngine *pThis = pNotification->pEngine;
     CONST JOB *pJob = pNotification->pJob;

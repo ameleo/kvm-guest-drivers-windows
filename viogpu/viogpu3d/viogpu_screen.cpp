@@ -369,6 +369,8 @@ NTSTATUS VioGpuScreen::Show(UINT SourceId, LONG64 Address, BOOLEAN Whole, RECT R
 
 void VioGpuScreen::Wake(_In_ KDPC *, _In_opt_ PVOID Context, _In_opt_ PVOID, _In_opt_ PVOID)
 {
+    // What Init gave.
+    _Analysis_assume_(Context != NULL);
     KeSetEvent(&reinterpret_cast<VioGpuScreen *>(Context)->m_Work, IO_NO_INCREMENT, FALSE);
 }
 
