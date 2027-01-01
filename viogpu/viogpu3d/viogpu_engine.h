@@ -76,9 +76,13 @@ struct VIOGPU_DMA_RECORD
     VOID *pCommands;
 };
 
-// The engine of the adapter: a thread that runs, one at a time and in order, the DMA buffers Windows submits, and tells
-// Windows when each has ended. Those of Windows copy surfaces in the memory of the guest. Those of the programs carry
-// commands for the host, which runs them in the context of their device: the thread waits for each.
+// The engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each
+// has ended, in the same order. Those of the programs carry commands for the host, which runs them in the context of
+// their device: the thread gives them to the host as they come, and several may run at a time. Those of Windows copy
+// surfaces in the memory of the guest: the thread does it itself, once all that came before has ended.
+//
+// The order of the ends is not documented. Each is told as the latest one (DXGKARGCB_NOTIFY_INTERRUPT_DATA), so none is
+// told before an earlier one.
 //
 // A component of its adapter. The thread lives from Start to Stop, and ends with nothing left in the queue.
 //
@@ -105,14 +109,14 @@ class VioGpuEngine : public VioGpuComponent
     {
         return (UINT)m_LastCompletedFence;
     }
-    // Drops what is queued, gives up on the host for what it runs, and returns once the thread touches no surface. At
-    // PASSIVE_LEVEL.
+    // Drops what is queued and what the host runs, and returns once the thread touches no surface. At PASSIVE_LEVEL.
     void Reset(void);
 
   private:
     struct JOB
     {
         LIST_ENTRY Entry;
+        VioGpuEngine *pEngine;
         // DXGK_INTERRUPT_DMA_COMPLETED for a DMA buffer, DXGK_INTERRUPT_DMA_PREEMPTED for a preemption, which is
         // answered when its turn comes: all that was submitted before has completed then.
         DXGK_INTERRUPT_TYPE Kind;
@@ -129,10 +133,12 @@ class VioGpuEngine : public VioGpuComponent
         UINT ContextId;
         LONG Epoch;
         INT Ring;
-        // The answer of the host. The job lasts until both the thread and the host are done with it: after a reset
-        // the host may answer late.
-        KEVENT Answered;
+        // It has ended, HostStatus and EndTime being set, and waits for its turn to be told. The job lasts until both
+        // the thread and the host are done with it: after a reset the host may answer late.
+        volatile LONG Ended;
         NTSTATUS HostStatus;
+        LARGE_INTEGER BeginTime;
+        LARGE_INTEGER EndTime;
         volatile LONG References;
     };
     struct NOTIFICATION
@@ -141,14 +147,20 @@ class VioGpuEngine : public VioGpuComponent
         CONST JOB *pJob;
     };
 
-    static JOB *NewJob(DXGK_INTERRUPT_TYPE Kind, UINT Fence, UINT NodeOrdinal, UINT EngineOrdinal);
+    JOB *NewJob(DXGK_INTERRUPT_TYPE Kind, UINT Fence, UINT NodeOrdinal, UINT EngineOrdinal);
     static void Release(_In_ JOB *pJob);
     void Queue(_In_ JOB *pJob);
     static KSTART_ROUTINE ThreadRoutine;
     void Run(void);
-    // FALSE when a reset came before the end.
-    BOOLEAN Execute(_In_ JOB *pJob);
-    BOOLEAN RunOnHost(_In_ JOB *pJob);
+    // Takes the next job, unless it is a copy that has to wait. NULL when there is none to start.
+    JOB *Take(void);
+    // Starts a job. It has ended already on return, unless the host runs it.
+    void Execute(_In_ JOB *pJob);
+    void StartOnHost(_In_ JOB *pJob);
+    // Tells Windows about the jobs that have ended, up to the first one that has not. FALSE when there was none.
+    BOOLEAN Retire(void);
+    // Forgets what was started, when Reset ran.
+    void DropStarted(void);
     static void HostDone(_In_opt_ PVOID Context, _In_ NTSTATUS Status);
     static void Copy(_In_ CONST VIOGPU_COPY_COMMAND *pCopy);
     // Marks the surfaces of a job as in use, or no longer.
@@ -159,15 +171,17 @@ class VioGpuEngine : public VioGpuComponent
     VioGpuAdapter *m_pAdapter;
     HANDLE m_hThread;
     KSPIN_LOCK m_Lock;
-    // Under m_Lock: the jobs not started, and how many times Reset ran.
+    // Under m_Lock: the jobs not started, and whether Reset wants those that are to be dropped.
     LIST_ENTRY m_Jobs;
-    ULONG m_Resets;
+    BOOLEAN m_DropStarted;
+    // The jobs started and not told to Windows yet, in order. Only the thread uses them.
+    LIST_ENTRY m_Started;
+    UINT m_StartedCount;
+    UINT m_StartedMost;
     // There is something to do, or the thread is to end.
     KEVENT m_Work;
-    // The queue is empty and the thread runs no job. Changed under m_Lock.
+    // Nothing is queued or started. Changed under m_Lock.
     KEVENT m_Idle;
-    // A reset is waiting for the thread.
-    KEVENT m_GiveUp;
     volatile BOOLEAN m_Stopping;
     volatile LONG m_LastCompletedFence;
 };
