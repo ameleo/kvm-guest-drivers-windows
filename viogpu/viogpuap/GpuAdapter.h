@@ -107,6 +107,9 @@ class GpuAdapter
     void SetAppliedGeneration(const VIOGPU_SOURCE_MODE &Answer);
     LONG SetResolution(PVIOGPU_DISP_MODE mode);
     SyncResult SyncResolution(void);
+    bool GetHostPosition(UINT SourceId, POINTL *pPosition);
+    std::wstring CurrentSizes(void);
+    bool SyncPosition(void);
     std::wstring CurrentLayout(void);
     LONG UpdateDisplayConfig(void);
     void ClearDisplayConfig(void);
@@ -122,6 +125,14 @@ class GpuAdapter
     HANDLE m_hResolutionEvent;
     bool m_DeviceEventOnly;
     EscapeKind m_Escape;
+    // The host's place the display has been given, relative to the primary display: given once, so that a place the user
+    // chooses afterwards stays.
+    bool m_Placed;
+    POINTL m_Place;
+    // The place last asked for that Windows did not give, because of the displays around it, and their sizes then
+    // (CurrentSizes): asked for again once they have changed.
+    std::wstring m_RefusedSizes;
+    POINTL m_Refused;
     // Why the last sync did not sync, and the status that said so, for the log line of a display left until the next
     // change.
     const wchar_t *m_SyncProblem;

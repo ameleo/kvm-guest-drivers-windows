@@ -34,6 +34,7 @@
 #define VIOGPU_SET_CUSTOM_RESOLUTION 0x02
 #define VIOGPU_GET_SOURCE_RESOLUTION 0x03
 #define VIOGPU_SET_SOURCE_APPLIED    0x04
+#define VIOGPU_GET_SOURCE_POSITION   0x05
 // The layouts per source the driver keeps an applied generation for, the oldest forgotten first.
 #define VIOGPU_APPLIED_LAYOUTS       4
 
@@ -80,6 +81,18 @@ typedef struct _VIOGPU_SOURCE_MODE
 } VIOGPU_SOURCE_MODE, *PVIOGPU_SOURCE_MODE;
 #pragma pack()
 
+// VIOGPU_GET_SOURCE_POSITION: the place, in the host's layout, of the display one VidPN source drives. SourceId is as
+// VIOGPU_SOURCE_MODE's, and the escape fails as VIOGPU_GET_SOURCE_RESOLUTION does. Only the offsets between displays
+// mean something: the host's layout may start anywhere, and a host that has none puts every display at the same place.
+#pragma pack(1)
+typedef struct _VIOGPU_SOURCE_POSITION
+{
+    ULONG SourceId;
+    LONG X;
+    LONG Y;
+} VIOGPU_SOURCE_POSITION, *PVIOGPU_SOURCE_POSITION;
+#pragma pack()
+
 #pragma pack(1)
 typedef struct _VIOGPU_ESCAPE
 {
@@ -89,6 +102,7 @@ typedef struct _VIOGPU_ESCAPE
         ULONG Id;
         VIOGPU_DISP_MODE Resolution;
         VIOGPU_SOURCE_MODE SourceMode;
+        VIOGPU_SOURCE_POSITION SourcePosition;
     } DUMMYUNIONNAME;
 } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
 #pragma pack()
@@ -99,6 +113,7 @@ C_ASSERT(sizeof(VIOGPU_DISP_MODE) == 4);
 C_ASSERT(FIELD_OFFSET(VIOGPU_ESCAPE, Id) == 4);
 C_ASSERT(FIELD_OFFSET(VIOGPU_ESCAPE, Resolution) + sizeof(VIOGPU_DISP_MODE) <= 8);
 C_ASSERT(sizeof(VIOGPU_SOURCE_MODE) == 28);
+C_ASSERT(sizeof(VIOGPU_SOURCE_POSITION) == 12);
 
 #define BASE_NAMED_OBJECTS    L"\\BaseNamedObjects\\"
 #define GLOBAL_OBJECTS        L"Global\\"

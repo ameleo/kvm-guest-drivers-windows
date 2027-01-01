@@ -175,6 +175,10 @@ BOOLEAN VioGpuHostDisplays::ReadDisplays(void)
                               VioGpuCommands::ScanoutSize(&info, ScanoutId, &xres, &yres) && xres != 0 && yres != 0;
         pDisplay->HostWidth = pDisplay->Connected ? xres : 0;
         pDisplay->HostHeight = pDisplay->Connected ? yres : 0;
+        // Unsigned in the protocol, but QEMU passes on the signed place its display backend gives: a monitor left of
+        // or above the first one is at a negative one.
+        pDisplay->HostX = pDisplay->Connected ? (LONG)info.pmodes[ScanoutId].r.x : 0;
+        pDisplay->HostY = pDisplay->Connected ? (LONG)info.pmodes[ScanoutId].r.y : 0;
         // A disabled scanout keeps the EDID and the modes it had: Publish carries them over.
         if (!pDisplay->Connected)
         {
@@ -320,7 +324,10 @@ void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
     VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES];
     VIOGPU_DISP_MODE preferred = {0};
 
-    ULONG rate = EdidGetRefreshRate(pDisplay->Edid, pDisplay->EdidSize);
+    // The built-in EDID, which stands in for the host's, says nothing about the host's rate. Bytes 8 to 17 name the
+    // monitor.
+    BOOLEAN builtin = RtlCompareMemory(pDisplay->Edid + 8, g_gpu_edid + 8, 10) == 10;
+    ULONG rate = builtin ? 0 : EdidGetRefreshRate(pDisplay->Edid, pDisplay->EdidSize);
     pDisplay->RefreshRate = (rate >= VIOGPU_MIN_REFRESH_RATE && rate <= VIOGPU_MAX_REFRESH_RATE) ? rate
                                                                                                  : VIOGPU_REFRESH_RATE;
     pDisplay->ModeCount = 0;

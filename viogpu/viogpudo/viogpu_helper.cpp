@@ -250,6 +250,15 @@ NTSTATUS VioGpuHelperChannel::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                            pVioGpuEscape->SourceMode.Generation);
                 break;
             }
+        case VIOGPU_GET_SOURCE_POSITION:
+            {
+                if (!EscapeDataFits(pEscape, sizeof(VIOGPU_SOURCE_POSITION)))
+                {
+                    return STATUS_INVALID_BUFFER_SIZE;
+                }
+                status = pController->GetSourcePosition(&pVioGpuEscape->SourcePosition);
+                break;
+            }
         default:
             DbgPrint(TRACE_LEVEL_ERROR, ("%s: invalid Escape type 0x%x\n", __FUNCTION__, pVioGpuEscape->Type));
             status = STATUS_INVALID_PARAMETER;

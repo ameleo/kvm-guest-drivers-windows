@@ -75,9 +75,9 @@ static const NTSTATUS StatusDeviceNotConnected = (NTSTATUS)0xC000009DL;
 
 GpuAdapter::GpuAdapter(const std::wstring LinkName)
     : m_hThread(NULL), m_hStopEvent(NULL), m_hResolutionEvent(NULL), m_DeviceEventOnly(false), m_Escape(EscapeUnknown),
-      m_SyncProblem(L""), m_SyncStatus(0), m_hDC(NULL), m_hAdapter(NULL), m_Id(0), m_PathIdx(INVALID_PATH_IDX),
-      m_PathArrayElements(0), m_ModeInfoArrayElements(0), m_pDisplayPathInfo(NULL), m_pDisplayModeInfo(NULL),
-      m_Flag(None)
+      m_Placed(false), m_Place{0, 0}, m_Refused{0, 0}, m_SyncProblem(L""), m_SyncStatus(0), m_hDC(NULL),
+      m_hAdapter(NULL), m_Id(0), m_PathIdx(INVALID_PATH_IDX), m_PathArrayElements(0), m_ModeInfoArrayElements(0),
+      m_pDisplayPathInfo(NULL), m_pDisplayModeInfo(NULL), m_Flag(None)
 {
     m_DeviceName = LinkName;
     PrintMessage(L"%ws %ws\n", __FUNCTIONW__, m_DeviceName.c_str());
@@ -451,11 +451,154 @@ LONG GpuAdapter::SetResolution(PVIOGPU_DISP_MODE mode)
     return result;
 }
 
+// The place, in the host's layout, of the display that a source of this adapter drives. False when the driver gives
+// none.
+bool GpuAdapter::GetHostPosition(UINT SourceId, POINTL *pPosition)
+{
+    VIOGPU_ESCAPE data{0};
+    D3DKMT_ESCAPE escape = {0};
+    escape.hAdapter = m_hAdapter;
+    escape.pPrivateDriverData = &data;
+    escape.PrivateDriverDataSize = sizeof(data);
+    data.DataLength = sizeof(VIOGPU_SOURCE_POSITION);
+    data.Type = VIOGPU_GET_SOURCE_POSITION;
+    data.SourcePosition.SourceId = SourceId;
+    NTSTATUS status = D3DKMTEscape(&escape);
+    if (!NT_SUCCESS(status))
+    {
+        PrintMessage(L"%ws source %u: no position, status 0x%08X\n", __FUNCTIONW__, SourceId, status);
+        return false;
+    }
+    pPosition->x = data.SourcePosition.X;
+    pPosition->y = data.SourcePosition.Y;
+    return true;
+}
+
+// The sizes of the displays of the last snapshot, in the order of CurrentLayout.
+std::wstring GpuAdapter::CurrentSizes(void)
+{
+    std::vector<std::wstring> Sizes;
+    for (UINT PathIdx = 0; PathIdx < GetNumbersOfPathArrayElements(); ++PathIdx)
+    {
+        const DISPLAYCONFIG_PATH_INFO &Path = m_pDisplayPathInfo[PathIdx];
+        if (Path.sourceInfo.modeInfoIdx < GetNumbersOfModeInfoArrayElements())
+        {
+            const DISPLAYCONFIG_SOURCE_MODE &Mode = m_pDisplayModeInfo[Path.sourceInfo.modeInfoIdx].sourceMode;
+            wchar_t Entry[64];
+            swprintf_s(Entry,
+                       L"%08lx%08lx:%u:%ux%u;",
+                       Path.sourceInfo.adapterId.HighPart,
+                       Path.sourceInfo.adapterId.LowPart,
+                       Path.sourceInfo.id,
+                       Mode.width,
+                       Mode.height);
+            Sizes.push_back(Entry);
+        }
+    }
+    std::sort(Sizes.begin(), Sizes.end());
+    std::wstring Result;
+    for (const std::wstring &Entry : Sizes)
+    {
+        Result += Entry;
+    }
+    return Result;
+}
+
+// Puts the display where the host's layout has it, relative to the primary display, which Windows keeps at 0, 0.
+// Windows sets a display it does not know right of the others. Only this display moves, and the set of active displays
+// is left alone. False when Windows put it elsewhere, as it lets displays neither overlap nor stand apart: another
+// display may not have its size yet. Under the display configuration lock.
+bool GpuAdapter::SyncPosition(void)
+{
+    // Again: the size may have just changed.
+    DISPLAYCONFIG_MODE_INFO *pOwn = UpdateDisplayConfig() == ERROR_SUCCESS ? GetDisplayConfig() : NULL;
+    if (m_Escape != EscapeSource || pOwn == NULL)
+    {
+        return true;
+    }
+    const DISPLAYCONFIG_PATH_SOURCE_INFO Own = m_pDisplayPathInfo[m_PathIdx].sourceInfo;
+    const DISPLAYCONFIG_PATH_SOURCE_INFO *pPrimary = NULL;
+    for (UINT PathIdx = 0; PathIdx < GetNumbersOfPathArrayElements() && pPrimary == NULL; ++PathIdx)
+    {
+        const DISPLAYCONFIG_PATH_SOURCE_INFO &Source = m_pDisplayPathInfo[PathIdx].sourceInfo;
+        if (Source.modeInfoIdx < GetNumbersOfModeInfoArrayElements())
+        {
+            const POINTL &Position = m_pDisplayModeInfo[Source.modeInfoIdx].sourceMode.position;
+            if (Position.x == 0 && Position.y == 0)
+            {
+                pPrimary = &Source;
+            }
+        }
+    }
+    if (pPrimary == NULL || pPrimary->id == Own.id || pPrimary->adapterId.LowPart != Own.adapterId.LowPart ||
+        pPrimary->adapterId.HighPart != Own.adapterId.HighPart)
+    {
+        // The primary display itself, or one on another adapter, of which the host's layout says nothing.
+        return true;
+    }
+
+    POINTL Place, Origin;
+    if (!GetHostPosition(Own.id, &Place) || !GetHostPosition(pPrimary->id, &Origin))
+    {
+        return true;
+    }
+    Place.x -= Origin.x;
+    Place.y -= Origin.y;
+    if (Place.x == 0 && Place.y == 0)
+    {
+        // The host has no layout.
+        return true;
+    }
+    if (m_Placed && m_Place.x == Place.x && m_Place.y == Place.y)
+    {
+        return true;
+    }
+    POINTL Current = pOwn->sourceMode.position;
+    if (Current.x != Place.x || Current.y != Place.y)
+    {
+        std::wstring Sizes = CurrentSizes();
+        if (m_RefusedSizes == Sizes && m_Refused.x == Place.x && m_Refused.y == Place.y)
+        {
+            return false;
+        }
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(dm);
+        dm.dmPosition.x = Place.x;
+        dm.dmPosition.y = Place.y;
+        dm.dmFields = DM_POSITION;
+        LONG result = ChangeDisplaySettingsExW(m_DeviceName.c_str(), &dm, NULL, CDS_UPDATEREGISTRY, NULL);
+        pOwn = UpdateDisplayConfig() == ERROR_SUCCESS ? GetDisplayConfig() : NULL;
+        if (pOwn != NULL)
+        {
+            Current = pOwn->sourceMode.position;
+        }
+        PrintMessage(L"%ws %ws: to %d,%d, ChangeDisplaySettingsEx = %d, now at %d,%d\n",
+                     __FUNCTIONW__,
+                     m_DeviceName.c_str(),
+                     Place.x,
+                     Place.y,
+                     result,
+                     Current.x,
+                     Current.y);
+        if (Current.x != Place.x || Current.y != Place.y)
+        {
+            m_Refused = Place;
+            m_RefusedSizes = Sizes;
+            return false;
+        }
+    }
+    m_Placed = true;
+    m_Place = Place;
+    m_RefusedSizes.clear();
+    return true;
+}
+
 // Gives the display the size the host asks for, unless its generation is the one last applied to the display in this
-// layout. Waiting when the display has no active path yet, as right after a replug, when the driver has no size for
-// it, when the driver answered for another scanout than the path's (a commit is moving the source), or when the
-// display configuration could not be read; SetFailed when the mode change failed; Failed when the driver refused
-// otherwise. The generation is recorded only once the display has the size.
+// layout, and then its place (SyncPosition). Waiting when the display has no active path yet, as right after a replug,
+// when the driver has no size for it, when the driver answered for another scanout than the path's (a commit is moving
+// the source), when the display configuration could not be read, or when Windows did not take the place; SetFailed when
+// the mode change failed; Failed when the driver refused otherwise. The generation is recorded only once the display
+// has the size.
 GpuAdapter::SyncResult GpuAdapter::SyncResolution(void)
 {
     PrintMessage(L"%ws\n", __FUNCTIONW__);
@@ -481,6 +624,8 @@ GpuAdapter::SyncResult GpuAdapter::SyncResolution(void)
     {
         // No active path: the display is not part of the desktop, so there is no mode to set.
         PrintMessage(L"%ws %ws has no active path\n", __FUNCTIONW__, m_DeviceName.c_str());
+        // Windows may put it anywhere when it comes back.
+        m_Placed = false;
         m_SyncProblem = L"no active path";
         Result = Waiting;
     }
@@ -545,6 +690,12 @@ GpuAdapter::SyncResult GpuAdapter::SyncResolution(void)
                 Result = SetFailed;
             }
         }
+    }
+    if (Result == Synced && !SyncPosition())
+    {
+        m_SyncProblem = L"Windows placed the display elsewhere";
+        m_SyncStatus = 0;
+        Result = Waiting;
     }
     UnlockDisplayConfig();
     return Result;

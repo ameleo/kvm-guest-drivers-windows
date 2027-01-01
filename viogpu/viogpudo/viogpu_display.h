@@ -59,6 +59,9 @@ typedef struct _VIOGPU_DISPLAY
     // The host's size for the scanout, 0x0 while it is disabled and before the host first answers.
     ULONG HostWidth;
     ULONG HostHeight;
+    // The scanout's place in the host's layout, 0, 0 while it is disabled.
+    LONG HostX;
+    LONG HostY;
     // The size viogpuap applies: 1024x768 at start, then the host's, the persistent one, or the one the escape set.
     VIOGPU_DISP_MODE Custom;
     // Changes with each change of Custom and each plug-in, to a value no scanout has had since the device started
@@ -216,6 +219,7 @@ class VioGpuDisplayController : public VioGpuComponent
                            _Out_ PBOOLEAN pChanged,
                            _Out_ PVIOGPU_DISP_MODE pSave);
     NTSTATUS GetSourceMode(_Inout_ PVIOGPU_SOURCE_MODE pMode);
+    NTSTATUS GetSourcePosition(_Inout_ PVIOGPU_SOURCE_POSITION pPosition);
     NTSTATUS Commit(ULONG Sources, _In_reads_(MAX_VIEWS) CONST VIOGPU_SOURCE_STATE *pStates, BOOLEAN EnforceMonitors);
     void SetRotation(UINT SourceId, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation);
     void SetVisible(UINT SourceId, BOOLEAN Visible);

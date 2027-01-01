@@ -140,7 +140,7 @@ void VioGpuDisplayController::Assume(UINT ScanoutId, _In_ const VIOGPU_DISPLAY *
 // Publishes what VioGpuHostDisplays read about a scanout, for the DDIs. A disabled scanout keeps the EDID and the modes
 // it had. The custom mode takes the host's size on a display event and whenever that size changes; at the host's first
 // answer the persistent mode, when set, then replaces it, as Assume set it before the answer. Returns whether the
-// display changed: its connection, size or EDID; pWasConnected receives whether it was connected before.
+// display changed: its connection, size, place or EDID; pWasConnected receives whether it was connected before.
 BOOLEAN VioGpuDisplayController::Publish(UINT ScanoutId,
                                          _Inout_ PVIOGPU_DISPLAY pDisplay,
                                          BOOLEAN Event,
@@ -167,6 +167,7 @@ BOOLEAN VioGpuDisplayController::Publish(UINT ScanoutId,
     BOOLEAN sizeChanged = pDisplay->HostWidth != pPublished->HostWidth ||
                           pDisplay->HostHeight != pPublished->HostHeight;
     BOOLEAN changed = sizeChanged || pDisplay->Connected != pPublished->Connected ||
+                      pDisplay->HostX != pPublished->HostX || pDisplay->HostY != pPublished->HostY ||
                       pDisplay->EdidSize != pPublished->EdidSize ||
                       RtlCompareMemory(pDisplay->Edid, pPublished->Edid, pDisplay->EdidSize) != pDisplay->EdidSize;
     // Merged here, under the lock: the escape may have just set it.
@@ -472,6 +473,30 @@ NTSTATUS VioGpuDisplayController::GetSourceMode(_Inout_ PVIOGPU_SOURCE_MODE pMod
               pMode->Resolution.YResolution,
               pMode->Generation));
     return STATUS_SUCCESS;
+}
+
+// VIOGPU_GET_SOURCE_POSITION: the place, in the host's layout, of the display the source's path drives. It fails as
+// GetSourceMode does.
+NTSTATUS VioGpuDisplayController::GetSourcePosition(_Inout_ PVIOGPU_SOURCE_POSITION pPosition)
+{
+    PAGED_CODE();
+
+    UINT SourceId = pPosition->SourceId;
+    if (SourceId >= GetSourceCount())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    BOOLEAN connected = FALSE;
+    LockShared();
+    UINT ScanoutId = m_Sources[SourceId].ScanoutId;
+    if (ScanoutId < GetScanoutCount())
+    {
+        connected = m_Scanouts[ScanoutId].Display.Connected;
+        pPosition->X = m_Scanouts[ScanoutId].Display.HostX;
+        pPosition->Y = m_Scanouts[ScanoutId].Display.HostY;
+    }
+    Unlock();
+    return connected ? STATUS_SUCCESS : STATUS_DEVICE_NOT_CONNECTED;
 }
 
 // Clips a rectangle of the presented surface to Width x Height. FALSE when nothing of it is left.
