@@ -326,10 +326,10 @@ static BOOLEAN ReadPicture(_In_ CONST VIOGPU_CREATE_MEMORY *pRequest, _Out_ VIOG
     return TRUE;
 }
 
-// What the processor may look at goes in segment 2, the memory shared with the host: the host shows it where Windows
-// puts it, and a program locks it. So does an image for the screen, which has to be where the processor can read it
-// (D3DDDI_ALLOCATIONINFO2), and which its address there names, and one that the engine copies. The rest is in segment
-// 3, where the place that Windows gives means nothing: the host has its own.
+// What the processor may look at goes in the memory shared with the host: the host shows it where Windows puts it, and
+// a program locks it. So does one that the engine copies. And so does an image for the screen, which its address there
+// names, in a segment of its own, or among the others when that is full (VIOGPU_SEGMENT_SCREEN). The rest is in the
+// segment of the card, where the place that Windows gives means nothing: the host has its own.
 static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *pInfo)
 {
     PAGED_CODE();
@@ -371,11 +371,11 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
     pInfo->Alignment = 0;
     pInfo->PitchAlignedSize = 0;
     pInfo->HintedBank.Value = 0;
-    // Segment 3 is bit 2 of a set. None to evict to: only an aperture segment may be named there.
+    // Segment 1 is bit 0 of a set. None to evict to: only an aperture segment may be named there.
     pInfo->PreferredSegment.Value = 0;
-    pInfo->PreferredSegment.SegmentId0 = 3;
-    pInfo->SupportedReadSegmentSet = 4;
-    pInfo->SupportedWriteSegmentSet = 4;
+    pInfo->PreferredSegment.SegmentId0 = VIOGPU_SEGMENT_CARD;
+    pInfo->SupportedReadSegmentSet = 1 << (VIOGPU_SEGMENT_CARD - 1);
+    pInfo->SupportedWriteSegmentSet = pInfo->SupportedReadSegmentSet;
     pInfo->EvictionSegmentSet = 0;
     pInfo->PhysicalAdapterIndex = 0;
     pInfo->FlagsWddm2.Value = 0;
@@ -384,9 +384,15 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
         // In one piece (AccessedPhysically), at a place that DXGK_OPERATION_NOTIFY_RESIDENCY tells. Evicted to the
         // memory of the guest, with a copy whose page tables tell the pages that take the content (VioGpuPagingSpace).
         pInfo->EvictionSegmentSet = 1;
-        pInfo->PreferredSegment.SegmentId0 = 2;
-        pInfo->SupportedReadSegmentSet = 2;
-        pInfo->SupportedWriteSegmentSet = 2;
+        pInfo->PreferredSegment.SegmentId0 = VIOGPU_SEGMENT_SHARED;
+        pInfo->SupportedReadSegmentSet = 1 << (VIOGPU_SEGMENT_SHARED - 1);
+        if (Memory.Picture.IsPrimary)
+        {
+            pInfo->PreferredSegment.SegmentId0 = VIOGPU_SEGMENT_SCREEN;
+            pInfo->PreferredSegment.SegmentId1 = VIOGPU_SEGMENT_SHARED;
+            pInfo->SupportedReadSegmentSet |= 1 << (VIOGPU_SEGMENT_SCREEN - 1);
+        }
+        pInfo->SupportedWriteSegmentSet = pInfo->SupportedReadSegmentSet;
         // For a program to lock it. None locks an image for the screen: being in a segment that the processor sees is
         // enough for Windows. And with direct flips Windows makes these images shareable, which it refuses together
         // with this flag outside of an aperture segment.

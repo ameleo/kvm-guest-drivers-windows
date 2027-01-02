@@ -44,6 +44,23 @@ struct VIOGPU3D_DEVICE;
 struct VIOGPU_MEMORY;
 struct VIOGPU_OPEN_ALLOCATION;
 
+// The segments of Windows for the memory of the card, and their sizes.
+//
+// Two are parts of the shared memory, which the processor sees: what the programs look at, from the start of it, then
+// the images for the screen, which the documentation wants there too (D3DDDI_ALLOCATIONINFO2::Flags.Primary). They are
+// apart because of a sleep. The programs still run while it takes the shared memory away, so that Windows has to save
+// what they write to. None writes to an image for the screen with the processor: the host keeps those, as it keeps the
+// third, which the processor does not see.
+#define VIOGPU_SEGMENT_SHARED 2
+#define VIOGPU_SEGMENT_CARD   3
+#define VIOGPU_SEGMENT_SCREEN 4
+struct VIOGPU_SEGMENT_SIZES
+{
+    ULONGLONG Shared;
+    ULONGLONG Screen;
+    ULONGLONG Card;
+};
+
 // VioGpuHost3D::OpenRows.
 struct VIOGPU_ROWS
 {
@@ -92,6 +109,9 @@ class VioGpuHost3D : public VioGpuComponent
     {
         return m_SharedSize;
     }
+    void GetSegmentSizes(_Out_ VIOGPU_SEGMENT_SIZES *pSizes) const;
+    // Where a place in a segment is in the shared memory, -1 for another segment.
+    LONGLONG GetPlace(UINT Segment, ULONGLONG Offset) const;
     // Windows has put the memory at this place of the shared memory, or taken it away (-1).
     void MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place);
     // Copies a part of such memory, whose place is Place for the time of the copy, to or from the pages of the guest

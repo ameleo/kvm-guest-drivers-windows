@@ -55,6 +55,7 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     m_MaxCursorSizeSetting = POINTER_SIZE;
 #if defined(VIOGPU3D)
     m_WantsHwQueues = TRUE;
+    m_VideoMemorySize = 0;
 #endif
     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
@@ -2653,6 +2654,9 @@ NTSTATUS VioGpuDod::GetRegisterInfo(void)
     value = 1;
     StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"HwQueues", &value);
     m_WantsHwQueues = !NT_SUCCESS(StatusOptional) || value != 0;
+    value = 0;
+    StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"VideoMemorySize", &value);
+    m_VideoMemorySize = NT_SUCCESS(StatusOptional) ? (ULONGLONG)value << 20 : 0;
 #endif
     value = 0;
     StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"PersistentDispMode0Width", &value);

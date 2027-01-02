@@ -323,6 +323,7 @@ class VioGpuDod
 #if defined(VIOGPU3D)
     LUID m_AdapterLuid;
     BOOLEAN m_WantsHwQueues;
+    ULONGLONG m_VideoMemorySize;
 #endif
 
   public:
@@ -349,6 +350,12 @@ class VioGpuDod
     BOOLEAN WantsHwQueues(void) const
     {
         return m_WantsHwQueues;
+    }
+    // How much memory the graphics card is to show, 0 when VideoMemorySize is not in the registry key of the adapter,
+    // in MB: the host does not tell, and several machines may share its card.
+    ULONGLONG GetVideoMemorySize(void) const
+    {
+        return m_VideoMemorySize;
     }
 #endif
     BOOLEAN IsPointerEnabled() const

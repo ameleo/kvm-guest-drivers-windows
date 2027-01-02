@@ -175,6 +175,51 @@ BOOLEAN VioGpuHost3D::Has3D(void) const
            m_pAdapter->HasFeature(VIRTIO_GPU_F_CONTEXT_INIT);
 }
 
+// The images for the screen take a few tens of MB each, and go among the others when there is no room.
+#define VIOGPU_SCREEN_SEGMENT_MAX 0x40000000ULL
+#define VIOGPU_VIDEO_MEMORY_MIN   0x10000000ULL
+
+// Windows shows their sum as the memory of the card. Without a size, each of the two kinds is as large as the shared
+// memory. The one that the processor sees is a quarter of a given size: most of what the programs have is not there.
+void VioGpuHost3D::GetSegmentSizes(_Out_ VIOGPU_SEGMENT_SIZES *pSizes) const
+{
+    PAGED_CODE();
+
+    RtlZeroMemory(pSizes, sizeof(*pSizes));
+    if (m_SharedSize == 0)
+    {
+        return;
+    }
+    ULONGLONG Total = m_pAdapter->GetVioGpu()->GetVideoMemorySize();
+    ULONGLONG Visible = m_SharedSize;
+    pSizes->Card = m_SharedSize;
+    if (Total != 0)
+    {
+        Total = max(Total, VIOGPU_VIDEO_MEMORY_MIN);
+        Visible = min(m_SharedSize, Total / 4);
+        pSizes->Card = Total - Visible;
+    }
+    pSizes->Screen = min(Visible / 4, VIOGPU_SCREEN_SEGMENT_MAX) & ~(ULONGLONG)(PAGE_SIZE - 1);
+    pSizes->Shared = Visible - pSizes->Screen;
+}
+
+LONGLONG VioGpuHost3D::GetPlace(UINT Segment, ULONGLONG Offset) const
+{
+    PAGED_CODE();
+
+    VIOGPU_SEGMENT_SIZES Sizes;
+    GetSegmentSizes(&Sizes);
+    if (Segment == VIOGPU_SEGMENT_SHARED && Offset < Sizes.Shared)
+    {
+        return (LONGLONG)Offset;
+    }
+    if (Segment == VIOGPU_SEGMENT_SCREEN && Offset < Sizes.Screen)
+    {
+        return (LONGLONG)(Sizes.Shared + Offset);
+    }
+    return -1;
+}
+
 void VioGpuHost3D::Open(void)
 {
     PAGED_CODE();

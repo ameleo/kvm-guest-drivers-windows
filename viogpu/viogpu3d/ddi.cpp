@@ -102,8 +102,8 @@ static DXGKDDI_SETSCHEDULINGLOGBUFFER VioGpu3DSetSchedulingLogBuffer;
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
 #define APERTURE_SEGMENT_SIZE    0x40000000LL
-// The memory shared with the host, after it. The address is the driver's choice too.
-#define SHARED_SEGMENT           2
+// The memory shared with the host, after it, then the one the processor does not see. The address is the driver's
+// choice too.
 #define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
 
 #pragma code_seg(push)
@@ -240,7 +240,7 @@ C_ASSERT(sizeof(VIOGPU_MEMORY_COMMAND) + (TRANSFER_MAX >> PAGE_SHIFT) * sizeof(P
 //
 // Then the memory shared with the host, when there is some, after utmapp/viogpu-wddm: memory of the GPU, which the
 // processor sees too, where Windows puts what the programs look at and the images for the screen. And the memory of the
-// GPU that the processor does not see, for the rest.
+// GPU that the processor does not see, for the rest (VIOGPU_SEGMENT_SHARED).
 static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
     PAGED_CODE();
@@ -257,8 +257,12 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %s\n", __FUNCTION__, pSegment == NULL ? "how many" : "which"));
 
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    ULONGLONG SharedSize = pAdapter != NULL ? pAdapter->GetHost3D()->GetSharedSize() : 0;
-    pSegmentInfo->NbSegment = SharedSize == 0 ? 1 : 3;
+    VIOGPU_SEGMENT_SIZES Sizes = {};
+    if (pAdapter != NULL)
+    {
+        pAdapter->GetHost3D()->GetSegmentSizes(&Sizes);
+    }
+    pSegmentInfo->NbSegment = Sizes.Shared == 0 ? 1 : VIOGPU_SEGMENT_SCREEN;
     if (pSegment == NULL)
     {
         return STATUS_SUCCESS;
@@ -284,28 +288,39 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     pSegment->Size = APERTURE_SEGMENT_SIZE;
     pSegment->CommitLimit = pSegment->Size;
 
-    if (SharedSize != 0)
+    if (Sizes.Shared != 0)
     {
         // CacheCoherent is for aperture segments only, whatever the host maps.
-        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + Stride);
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + (VIOGPU_SEGMENT_SHARED - 1) * Stride);
         RtlZeroMemory(pSegment, sizeof(*pSegment));
         // Not said to be preserved: Windows then takes what is there to the memory of the guest before a sleep, which
         // takes the shared memory away while the programs still run, and brings it back after.
         pSegment->Flags.CpuVisible = TRUE;
-        // The images for the screen are there, and the host shows them from there.
+        // Images for the screen may be there, and the host shows them from there.
         pSegment->Flags.DirectFlip = TRUE;
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
         pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
-        pSegment->Size = (SIZE_T)SharedSize;
+        pSegment->Size = (SIZE_T)Sizes.Shared;
         pSegment->CommitLimit = pSegment->Size;
 
-        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + 2 * Stride);
+        // Their own, with nothing to save before a sleep.
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + (VIOGPU_SEGMENT_SCREEN - 1) * Stride);
         RtlZeroMemory(pSegment, sizeof(*pSegment));
-        // Nothing to save before a sleep.
+        pSegment->Flags.CpuVisible = TRUE;
+        pSegment->Flags.DirectFlip = TRUE;
         pSegment->Flags.PreservedDuringStandby = pAdapter->GetHost3D()->KeepsStateInD3();
-        pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS + (LONGLONG)SharedSize;
-        // The host does not tell how much memory its GPU has.
-        pSegment->Size = (SIZE_T)SharedSize;
+        pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS + (LONGLONG)Sizes.Shared;
+        pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
+        pSegment->CpuTranslatedAddress.QuadPart += (LONGLONG)Sizes.Shared;
+        pSegment->Size = (SIZE_T)Sizes.Screen;
+        pSegment->CommitLimit = pSegment->Size;
+
+        // Nor here.
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + (VIOGPU_SEGMENT_CARD - 1) * Stride);
+        RtlZeroMemory(pSegment, sizeof(*pSegment));
+        pSegment->Flags.PreservedDuringStandby = pAdapter->GetHost3D()->KeepsStateInD3();
+        pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS + (LONGLONG)pAdapter->GetHost3D()->GetSharedSize();
+        pSegment->Size = (SIZE_T)Sizes.Card;
         pSegment->CommitLimit = pSegment->Size;
     }
     return STATUS_SUCCESS;
@@ -995,8 +1010,13 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
             if (pAllocation != NULL && pAllocation->GetMemory()->IsVisible)
             {
                 // From the start of the segment, which the documentation does not say. The address is for the screen.
-                BOOLEAN IsThere = pNotify->Resident && pNotify->PhysicalAddress.SegmentId == SHARED_SEGMENT;
-                LONGLONG Place = IsThere ? (LONGLONG)pNotify->PhysicalAddress.SegmentOffset : -1;
+                LONGLONG Place = -1;
+                if (pNotify->Resident)
+                {
+                    Place = pAdapter->GetHost3D()->GetPlace(pNotify->PhysicalAddress.SegmentId,
+                                                            pNotify->PhysicalAddress.SegmentOffset);
+                }
+                BOOLEAN IsThere = Place >= 0;
                 if (!IsThere && pAdapter->GetPagingEngine()->IsReset())
                 {
                     pAdapter->GetPagingEngine()->TakeAway(VIOGPU_COMMAND_RESIDENCY, pAllocation);
@@ -1065,9 +1085,18 @@ static NTSTATUS APIENTRY VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter,
                                                                     : pTransfer->DestinationVirtualAddress;
                     VioGpuPagingSpace *pSpace = pAdapter->GetHost3D()->GetPagingSpace();
                     PFN_NUMBER First = 0;
-                    BOOLEAN IsKnown = pSpace->GetPages(Host, SHARED_SEGMENT, 1, &First) &&
+                    LONGLONG Place = -1;
+                    if (pSpace->GetPages(Host, VIOGPU_SEGMENT_SHARED, 1, &First))
+                    {
+                        Place = pAdapter->GetHost3D()->GetPlace(VIOGPU_SEGMENT_SHARED, (ULONGLONG)First << PAGE_SHIFT);
+                    }
+                    else if (pSpace->GetPages(Host, VIOGPU_SEGMENT_SCREEN, 1, &First))
+                    {
+                        Place = pAdapter->GetHost3D()->GetPlace(VIOGPU_SEGMENT_SCREEN, (ULONGLONG)First << PAGE_SHIFT);
+                    }
+                    BOOLEAN IsKnown = Place >= 0 &&
                                       pSpace->GetPages(Guest + Done, 0, pCommand->PageCount, pCommand->Pages);
-                    pCommand->Place = ((LONGLONG)First << PAGE_SHIFT) - (LONGLONG)pTransfer->AllocationOffsetInBytes;
+                    pCommand->Place = Place - (LONGLONG)pTransfer->AllocationOffsetInBytes;
                     if (!IsKnown)
                     {
                         // VioGpuHost3D::Transfer tells that the copy is not done.
