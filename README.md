@@ -9,6 +9,7 @@ This is [Ameleo](https://www.ameleo.fr)'s fork of
 | Branch | Content |
 |---|---|
 | `viogpu-2d` (default) | Mikhail Malyshev's series ([#1735](https://github.com/virtio-win/kvm-guest-drivers-windows/pull/1735)) with Ameleo's changes on top |
+| `viogpu-3d` | `viogpu-2d` with `viogpu3d`, the driver with 3D, in development |
 | `viogpu-rucoder` | That series alone |
 | `viogpu-main` | Ameleo's previous driver, kept as it is. The release 100.200.323.0 comes from it |
 | `master` | A copy of upstream's |
