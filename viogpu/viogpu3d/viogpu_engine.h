@@ -33,6 +33,7 @@
 #pragma once
 #include "helper.h"
 #include "viogpu_component.h"
+#include "viogpu_hwqueue.h"
 
 class VioGpuAdapter;
 class VioGpuAllocation;
@@ -205,7 +206,7 @@ class VioGpuEngine : public VioGpuComponent
         // too, up to the jobs with these numbers.
         BOOLEAN Waits;
         LONG64 Barrier;
-        LONG64 HwBarrier;
+        LONG64 HwBarriers[VIOGPU_HW_ENGINES];
         // Each job of an engine has the next number.
         LONG64 Number;
         // Reset came: nothing to report, and only what a paging buffer said of places to do.

@@ -368,7 +368,7 @@ static UINT GetNodeCount(_In_ CONST HANDLE hAdapter)
 {
     PAGED_CODE();
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    return pAdapter != NULL && pAdapter->GetHwQueues()->IsOn() ? VIOGPU_HW_QUEUE_NODE + 1 : VIOGPU_ENGINES;
+    return pAdapter != NULL && pAdapter->GetHwQueues()->IsOn() ? VIOGPU_ENGINES + VIOGPU_HW_ENGINES : VIOGPU_ENGINES;
 }
 C_ASSERT(VIOGPU_HW_QUEUE_NODE == VIOGPU_ENGINES);
 
@@ -390,6 +390,8 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
     Info.Flags.Wddm2 = 1;
     Info.Flags.HwQueues = pAdapter->GetHwQueues()->IsOn();
+    Info.Flags.VideoNode = Info.Flags.HwQueues;
+    Info.Flags.VideoEncodeNode = Info.Flags.HwQueues;
     Info.Flags.StopCommands = 1;
     Info.Flags.Contract = VIOGPU_CONTRACT_VERSION;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
@@ -723,6 +725,12 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE hAdapter,
         RtlCopyMemory(pGetNodeMetadata->FriendlyName, Name, sizeof(Name));
         pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
     }
+    else if (Node == VIOGPU_VIDEO_NODE || Node == VIOGPU_VIDEO_ENCODE_NODE)
+    {
+        pGetNodeMetadata->EngineType = Node == VIOGPU_VIDEO_NODE ? DXGK_ENGINE_TYPE_VIDEO_DECODE
+                                                                 : DXGK_ENGINE_TYPE_VIDEO_ENCODE;
+        pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
+    }
     else
     {
         pGetNodeMetadata->EngineType = Node == VIOGPU_NODE_PAGING ? DXGK_ENGINE_TYPE_COPY : DXGK_ENGINE_TYPE_3D;
@@ -758,7 +766,7 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
         return STATUS_INVALID_PARAMETER;
     }
     CONST HANDLE hAdapter = reinterpret_cast<CONST VIOGPU3D_DEVICE *>(hDevice)->hAdapter;
-    BOOLEAN HasQueues = pCreateContext->NodeOrdinal == VIOGPU_HW_QUEUE_NODE;
+    BOOLEAN HasQueues = pCreateContext->NodeOrdinal >= VIOGPU_HW_QUEUE_NODE;
     if (pCreateContext->NodeOrdinal >= GetNodeCount(hAdapter) ||
         HasQueues != (BOOLEAN)pCreateContext->Flags.HwQueueSupported || (IsSystem && HasQueues) ||
         (!IsSystem && pCreateContext->NodeOrdinal == VIOGPU_NODE_PAGING))
@@ -777,9 +785,10 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
     pContext->pHwContext = NULL;
     if (HasQueues)
     {
-        pContext->pHwContext = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter()->GetHwQueues()->CreateContext(
-            pContext,
-            pCreateContext->hContext);
+        // There is an adapter, as the engine is one that GetNodeCount counts.
+        VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+        pContext->pHwContext =
+            pAdapter->GetHwQueues(pCreateContext->NodeOrdinal)->CreateContext(pContext, pCreateContext->hContext);
         if (pContext->pHwContext == NULL)
         {
             delete pContext;
@@ -901,11 +910,12 @@ static NTSTATUS APIENTRY VioGpu3DSetSchedulingLogBuffer(_In_ CONST HANDLE hAdapt
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s node %u, %u entries\n", __FUNCTION__, pSetLog->NodeOrdinal, pSetLog->NumberOfEntries));
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    if (pAdapter == NULL || pSetLog->NodeOrdinal != VIOGPU_HW_QUEUE_NODE)
+    VioGpuHwQueues *pQueues = pAdapter != NULL ? pAdapter->GetHwQueues(pSetLog->NodeOrdinal) : NULL;
+    if (pQueues == NULL)
     {
         return STATUS_INVALID_PARAMETER;
     }
-    pAdapter->GetHwQueues()->SetLog(pSetLog->LogBufferCpuVa, pSetLog->NumberOfEntries);
+    pQueues->SetLog(pSetLog->LogBufferCpuVa, pSetLog->NumberOfEntries);
     return STATUS_SUCCESS;
 }
 
@@ -1436,14 +1446,14 @@ static NTSTATUS APIENTRY VioGpu3DResetEngine(_In_ CONST HANDLE, _Inout_ DXGKARG_
     return STATUS_UNSUCCESSFUL;
 }
 
-// The one with the hardware queues.
+// One with hardware queues.
 static NTSTATUS APIENTRY VioGpu3DResetHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETHWENGINE *pReset)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pReset->NodeOrdinal));
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    return pAdapter != NULL && pReset->NodeOrdinal == VIOGPU_HW_QUEUE_NODE ? pAdapter->GetHwQueues()->ResetEngine()
-                                                                           : STATUS_UNSUCCESSFUL;
+    VioGpuHwQueues *pQueues = pAdapter != NULL ? pAdapter->GetHwQueues(pReset->NodeOrdinal) : NULL;
+    return pQueues != NULL ? pQueues->ResetEngine() : STATUS_UNSUCCESSFUL;
 }
 
 static NTSTATUS APIENTRY VioGpu3DResumeHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESUMEHWENGINE *pResume)
@@ -1451,11 +1461,12 @@ static NTSTATUS APIENTRY VioGpu3DResumeHwEngine(_In_ CONST HANDLE hAdapter, _Ino
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pResume->NodeOrdinal));
     VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
-    if (pAdapter == NULL || pResume->NodeOrdinal != VIOGPU_HW_QUEUE_NODE)
+    VioGpuHwQueues *pQueues = pAdapter != NULL ? pAdapter->GetHwQueues(pResume->NodeOrdinal) : NULL;
+    if (pQueues == NULL)
     {
         return STATUS_UNSUCCESSFUL;
     }
-    pAdapter->GetHwQueues()->ResumeEngine();
+    pQueues->ResumeEngine();
     return STATUS_SUCCESS;
 }
 
@@ -1468,7 +1479,10 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
     {
         // The programs first: the other may wait for what they do.
         pAdapter->GetEngine()->Reset();
-        pAdapter->GetHwQueues()->Reset();
+        for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+        {
+            pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i)->Reset();
+        }
         pAdapter->GetPagingEngine()->Reset();
         // Every device is lost. The host would still go on with their work, and the next ones would wait for it.
         pAdapter->GetHost3D()->StopContexts();
@@ -1485,7 +1499,10 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE hAdapter)
     {
         pAdapter->GetPagingEngine()->Restart();
         pAdapter->GetEngine()->Restart();
-        pAdapter->GetHwQueues()->Restart();
+        for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+        {
+            pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i)->Restart();
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -1718,8 +1735,12 @@ static NTSTATUS APIENTRY VioGpu3DCollectDiagnosticInfo(_In_ CONST PDEVICE_OBJECT
                 Report.Engines[i].LastCompletedFence = pEngine->GetLastCompletedFence();
                 IsBusy = IsBusy || Report.Engines[i].Queued != Report.Engines[i].Over;
             }
-            Report.HwQueuesStarted = pAdapter->GetHwQueues()->GetStartedCount();
-            Report.HwQueuesWaiting = pAdapter->GetHwQueues()->GetWaitingCount();
+            for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+            {
+                CONST VioGpuHwQueues *pQueues = pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i);
+                Report.HwQueuesStarted += pQueues->GetStartedCount();
+                Report.HwQueuesWaiting += pQueues->GetWaitingCount();
+            }
             IsBusy = IsBusy || Report.HwQueuesStarted != 0 || Report.HwQueuesWaiting != 0;
             BOOLEAN IsNamed = FALSE;
             BOOLEAN IsLate = FALSE;

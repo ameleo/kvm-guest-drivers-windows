@@ -30,6 +30,11 @@
 #pragma once
 #include "helper.h"
 #include "viogpu_component.h"
+#include "viogpum.h"
+
+// The engines with hardware queues, which follow each other from VIOGPU_HW_QUEUE_NODE on.
+#define VIOGPU_HW_ENGINES (VIOGPU_VIDEO_ENCODE_NODE - VIOGPU_HW_QUEUE_NODE + 1)
+C_ASSERT(VIOGPU_VIDEO_NODE == VIOGPU_HW_QUEUE_NODE + 1 && VIOGPU_HW_ENGINES == 3);
 
 class VioGpuAdapter;
 class VioGpuHwQueues;
@@ -73,9 +78,10 @@ struct VIOGPU_HW_QUEUE
 // another queue. A job has ended when its number is in the progress fence of its queue, of 64 bits, which Windows and
 // the program read: there is no interrupt for each, but one that says to look.
 //
-// They are an engine of their own, VIOGPU_HW_QUEUE_NODE: such an engine refuses the contexts without queues, so the
-// presents and Windows itself stay on the one of the programs. It is there when Windows lets the driver have it, as the
-// user may turn it off, and unless HwQueues is 0 in the registry key of the adapter.
+// They are engines of their own, VIOGPU_HW_QUEUE_NODE and the ones for video: such an engine refuses the contexts
+// without queues, so the presents and Windows itself stay on the one of the programs. Each has an object of this class.
+// They are there when Windows lets the driver have them, as the user may turn them off, and unless HwQueues is 0 in the
+// registry key of the adapter.
 //
 // The pages of the documentation on these functions do not say which are required, nor what follows, found by reading
 // what Windows does:
@@ -95,6 +101,11 @@ struct VIOGPU_HW_QUEUE
 class VioGpuHwQueues : public VioGpuComponent
 {
   public:
+    // After Init: which of these engines it is.
+    void SetNode(UINT Node)
+    {
+        m_Node = Node;
+    }
     void Init(_In_ VioGpuAdapter *pAdapter);
     NTSTATUS Start(void) override;
     void Stop(void) override;
@@ -205,6 +216,7 @@ class VioGpuHwQueues : public VioGpuComponent
     void WriteLog(ULONGLONG Time, _In_ CONST VIOGPU_HW_CONTEXT *pContext, DXGK_SCHEDULING_LOG_CONTEXT_STATE State);
 
     VioGpuAdapter *m_pAdapter;
+    UINT m_Node;
     BOOLEAN m_IsOn;
     HANDLE m_hThread;
     volatile BOOLEAN m_Stopping;

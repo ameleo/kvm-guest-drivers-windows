@@ -78,7 +78,7 @@ class VioGpuDod;
 UINT ColorFormat(UINT format);
 
 // The most components an adapter has.
-#define VIOGPU_MAX_COMPONENTS 10
+#define VIOGPU_MAX_COMPONENTS 12
 
 class VioGpuAdapter : IVioGpuPCI
 {
@@ -112,9 +112,11 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return Node == VIOGPU_NODE_PAGING ? &m_PagingEngine : &m_Engine;
     }
-    VioGpuHwQueues *GetHwQueues(void)
+    // NULL for an engine without hardware queues. They are all on, or none is.
+    VioGpuHwQueues *GetHwQueues(UINT Node = VIOGPU_HW_QUEUE_NODE)
     {
-        return &m_HwQueues;
+        UINT Index = Node - VIOGPU_HW_QUEUE_NODE;
+        return Node >= VIOGPU_HW_QUEUE_NODE && Index < VIOGPU_HW_ENGINES ? &m_HwQueues[Index] : NULL;
     }
     VioGpuHost3D *GetHost3D(void)
     {
@@ -281,7 +283,7 @@ class VioGpuAdapter : IVioGpuPCI
 #if defined(VIOGPU3D)
     VioGpuEngine m_Engine;
     VioGpuEngine m_PagingEngine;
-    VioGpuHwQueues m_HwQueues;
+    VioGpuHwQueues m_HwQueues[VIOGPU_HW_ENGINES];
     VioGpuHost3D m_Host3D;
     VioGpuScreen m_Screen;
 #endif

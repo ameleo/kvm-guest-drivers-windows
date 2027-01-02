@@ -482,7 +482,10 @@ void VioGpuEngine::Submit(UINT Fence,
     if (NodeOrdinal == VIOGPU_NODE_PAGING)
     {
         pJob->Barrier = InterlockedCompareExchange64(&m_pAdapter->GetEngine()->m_Queued, 0, 0);
-        pJob->HwBarrier = m_pAdapter->GetHwQueues()->GetQueuedCount();
+        for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+        {
+            pJob->HwBarriers[i] = m_pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i)->GetQueuedCount();
+        }
     }
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s node %u, fence %u, %u commands\n", __FUNCTION__, NodeOrdinal, Fence, pJob->RecordCount));
@@ -579,10 +582,21 @@ BOOLEAN VioGpuEngine::HasToWait(_In_ CONST JOB *pJob) const
     }
     // It may copy what an earlier one makes, or take away what it uses.
     CONST VioGpuEngine *pPrograms = m_pAdapter->GetEngine();
-    return !IsListEmpty(&m_Started) ||
-           (pPrograms != this &&
-            (InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) < pJob->Barrier ||
-             !m_pAdapter->GetHwQueues()->IsOver(pJob->HwBarrier)));
+    if (!IsListEmpty(&m_Started))
+    {
+        return TRUE;
+    }
+    if (pPrograms == this)
+    {
+        return FALSE;
+    }
+    // Each is asked, to be told when it goes on.
+    BOOLEAN IsOver = InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) >= pJob->Barrier;
+    for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+    {
+        IsOver = m_pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i)->IsOver(pJob->HwBarriers[i]) && IsOver;
+    }
+    return !IsOver;
 }
 
 void VioGpuEngine::SetOver(_In_ CONST JOB *pJob)

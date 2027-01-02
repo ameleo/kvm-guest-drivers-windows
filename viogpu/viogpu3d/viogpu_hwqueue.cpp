@@ -47,6 +47,7 @@ void VioGpuHwQueues::Init(_In_ VioGpuAdapter *pAdapter)
     PAGED_CODE();
 
     m_pAdapter = pAdapter;
+    m_Node = VIOGPU_HW_QUEUE_NODE;
     m_IsOn = FALSE;
     m_hThread = NULL;
     m_Stopping = FALSE;
@@ -391,8 +392,9 @@ NTSTATUS VioGpuHwQueues::Submit(_In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubm
         }
     }
     DbgPrint(IsRefused ? TRACE_LEVEL_ERROR : TRACE_LEVEL_WARNING,
-             ("3D: %s queue %p, fence %I64u, context %u, flags 0x%X, %u bytes: %s\n",
+             ("3D: %s node %u, queue %p, fence %I64u, context %u, flags 0x%X, %u bytes: %s\n",
               __FUNCTION__,
+              m_Node,
               pQueue,
               pJob->Value,
               pJob->ContextId,
@@ -698,13 +700,13 @@ void VioGpuHwQueues::CheckProgress(void)
         m_IsTimeoutTold = TRUE;
         DXGKARGCB_NOTIFY_INTERRUPT_DATA Data = {};
         Data.InterruptType = DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT;
-        Data.GpuEngineTimeout.NodeOrdinal = VIOGPU_HW_QUEUE_NODE;
+        Data.GpuEngineTimeout.NodeOrdinal = m_Node;
         Notify(&Data);
     }
     KeReleaseSpinLock(&m_Lock, OldIrql);
     if (IsNews)
     {
-        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s the engine is stuck\n", __FUNCTION__));
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s node %u is stuck\n", __FUNCTION__, m_Node));
     }
 }
 
@@ -869,7 +871,7 @@ void VioGpuHwQueues::TellFences(void)
     KeMemoryBarrier();
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data = {};
     Data.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
-    Data.MonitoredFenceSignaled.NodeOrdinal = VIOGPU_HW_QUEUE_NODE;
+    Data.MonitoredFenceSignaled.NodeOrdinal = m_Node;
     Notify(&Data);
 }
 
@@ -887,7 +889,7 @@ void VioGpuHwQueues::TellFault(_In_ CONST JOB *pJob)
     Data.HwQueuePageFaulted.FaultedVirtualAddress = D3DGPU_NULL;
     Data.HwQueuePageFaulted.FaultedPrimitiveAPISequenceNumber = DXGK_PRIMITIVE_API_SEQUENCE_NUMBER_UNKNOWN;
     Data.HwQueuePageFaulted.FaultedHwQueue = pJob->pQueue->hRuntime;
-    Data.HwQueuePageFaulted.NodeOrdinal = VIOGPU_HW_QUEUE_NODE;
+    Data.HwQueuePageFaulted.NodeOrdinal = m_Node;
     Data.HwQueuePageFaulted.FaultedPipelineStage = DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
     Data.HwQueuePageFaulted.FaultedBindTableEntry = DXGK_BIND_TABLE_ENTRY_UNKNOWN;
     Data.HwQueuePageFaulted.FaultErrorCode.IsDeviceSpecificCodeReservedBit = 1;

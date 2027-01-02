@@ -2704,12 +2704,18 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
 #if defined(VIOGPU3D)
     m_Engine.Init(this);
     m_PagingEngine.Init(this);
-    m_HwQueues.Init(this);
+    for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+    {
+        m_HwQueues[i].Init(this);
+        m_HwQueues[i].SetNode(VIOGPU_HW_QUEUE_NODE + i);
+    }
     m_Host3D.Init(this);
     m_Screen.Init(this);
     // The engine that moves the memory stops after the other, and the hardware queues, for which it may wait.
     VioGpuComponent *Components[] = {&m_PagingEngine,
-                                     &m_HwQueues,
+                                     &m_HwQueues[0],
+                                     &m_HwQueues[1],
+                                     &m_HwQueues[2],
                                      &m_Engine,
                                      &m_Host3D,
                                      &m_Controller,
@@ -2974,8 +2980,12 @@ BOOLEAN VioGpuAdapter::FallAsleep(void)
         return FALSE;
     }
     ULONGLONG JobsDeadline = KeQueryInterruptTime() + VIOGPU_SLEEP_JOBS_MS * 10000ULL;
-    if (!m_Engine.WaitIdle(JobsDeadline) || !m_HwQueues.WaitIdle(JobsDeadline) ||
-        !m_PagingEngine.WaitIdle(JobsDeadline))
+    BOOLEAN IsIdle = m_Engine.WaitIdle(JobsDeadline);
+    for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
+    {
+        IsIdle = m_HwQueues[i].WaitIdle(JobsDeadline) && IsIdle;
+    }
+    if (!IsIdle || !m_PagingEngine.WaitIdle(JobsDeadline))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("%s the host still has jobs: the device is closed\n", __FUNCTION__));
         return FALSE;
