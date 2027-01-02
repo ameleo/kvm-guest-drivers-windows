@@ -52,9 +52,10 @@ struct VIOGPU_HW_CONTEXT
     VIOGPU3D_CONTEXT *pContext;
     CONST VIOGPU3D_DEVICE *pDevice;
     volatile LONG References;
-    // The jobs that were started and have not ended, and when the last one for the GPU ended, 0 for never.
+    // The jobs that were started and have not ended.
     UINT Started;
-    LONGLONG LastEnd;
+    // While ResetEngine stops its program: what ends is not told yet.
+    BOOLEAN IsLost;
     // No other job starts. Windows waits for those that were started, when it was told that there are some.
     BOOLEAN IsSuspended;
     BOOLEAN IsAwaited;
@@ -250,6 +251,8 @@ class VioGpuHwQueues : public VioGpuComponent
     BOOLEAN m_IsReset;
     // From ResetEngine to ResumeEngine: nothing starts, and Windows is told nothing.
     BOOLEAN m_IsHeld;
+    // ResetEngine is at work: nothing starts.
+    BOOLEAN m_IsResetting;
     // When a job for the GPU last ended, and whether Windows was told since then that the engine has timed out.
     LONGLONG m_LastEnd;
     BOOLEAN m_IsTimeoutTold;

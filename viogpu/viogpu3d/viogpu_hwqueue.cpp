@@ -64,6 +64,7 @@ void VioGpuHwQueues::Init(_In_ VioGpuAdapter *pAdapter)
     m_IsAwaited = FALSE;
     m_IsReset = FALSE;
     m_IsHeld = FALSE;
+    m_IsResetting = FALSE;
     m_LastEnd = 0;
     m_IsTimeoutTold = FALSE;
     m_Delay = 0;
@@ -425,7 +426,8 @@ VioGpuHwQueues::JOB *VioGpuHwQueues::Take(void)
     JOB *pTaken = NULL;
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
-    for (LIST_ENTRY *pEntry = m_Waiting.Flink; pEntry != &m_Waiting && !m_IsReset && !m_IsHeld; pEntry = pEntry->Flink)
+    BOOLEAN IsOpen = !m_IsReset && !m_IsHeld && !m_IsResetting;
+    for (LIST_ENTRY *pEntry = m_Waiting.Flink; pEntry != &m_Waiting && IsOpen; pEntry = pEntry->Flink)
     {
         JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InWaiting);
         if (pJob->pQueue->pContext->IsSuspended)
@@ -492,13 +494,13 @@ void VioGpuHwQueues::End(_In_ JOB *pJob)
     pContext->Started--;
     if (pJob->IsForGpu)
     {
-        pContext->LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
-        m_LastEnd = pContext->LastEnd;
+        m_LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
         m_IsTimeoutTold = FALSE;
     }
 
+    // The fences of a program that is being stopped wait until Windows knows that it is lost (ResetEngine).
     BOOLEAN IsNews = FALSE;
-    while (!IsListEmpty(&pQueue->Jobs))
+    while (!pContext->IsLost && !IsListEmpty(&pQueue->Jobs))
     {
         JOB *pFirst = CONTAINING_RECORD(pQueue->Jobs.Flink, JOB, InQueue);
         if (!pFirst->HasEnded)
@@ -677,6 +679,7 @@ void VioGpuHwQueues::Restart(void)
     KeAcquireSpinLock(&m_Lock, &OldIrql);
     m_IsReset = FALSE;
     m_IsHeld = FALSE;
+    m_IsResetting = FALSE;
     // The jobs that are left have a whole delay again.
     m_LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
     m_IsTimeoutTold = FALSE;
@@ -739,46 +742,30 @@ void VioGpuHwQueues::CheckProgress(void)
     }
 }
 
-// The host does not tell which context holds its GPU. What is known is the order of things. The last job that ended
-// tells when the GPU still worked for everybody: the one that holds it since then is one of those that had a job there
-// at that time, or the first one to come after. Those that came later only wait. Among them it is the one that has gone
-// the longest without an end: the GPU worked for the others until then. This may be wrong, as when two programs went on
-// together until then. The engine is still stuck in that case, and the next one is found after another delay.
+// The host does not tell which context holds its GPU: it is taken to be the one whose job has been there the longest,
+// as those that came after it wait for it. But not one that was there for the whole delay while others still ended
+// theirs: it lets them have the GPU. Should this be wrong, the engine is still stuck, and the next one is found after
+// another delay.
 VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
 {
-    VIOGPU_HW_CONTEXT *pFound = NULL;
-    VIOGPU_HW_CONTEXT *pNext = NULL;
-    LONGLONG NextBegin = 0;
+    CONST JOB *pFound = NULL;
+    BOOLEAN IsFoundFair = FALSE;
     for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
     {
         CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
-        VIOGPU_HW_CONTEXT *pContext = pJob->pQueue->pContext;
         if (!pJob->IsStarted || !pJob->IsForGpu || pJob->pQueue->IsDead)
         {
             continue;
         }
-        if (pJob->BeginTime.QuadPart <= m_LastEnd)
+        BOOLEAN IsFair = m_LastEnd - pJob->BeginTime.QuadPart >= m_Delay;
+        if (pFound == NULL || (IsFoundFair && !IsFair) ||
+            (IsFoundFair == IsFair && pJob->BeginTime.QuadPart < pFound->BeginTime.QuadPart))
         {
-            pFound = pFound == NULL || pContext->LastEnd < pFound->LastEnd ? pContext : pFound;
-        }
-        else if (pNext == NULL || pJob->BeginTime.QuadPart < NextBegin)
-        {
-            // It is no other one when this context had a job there before.
-            BOOLEAN IsNew = TRUE;
-            for (LIST_ENTRY *pOther = m_Jobs.Flink; pOther != pEntry && IsNew; pOther = pOther->Flink)
-            {
-                CONST JOB *pBefore = CONTAINING_RECORD(pOther, JOB, InAll);
-                IsNew = !pBefore->IsStarted || !pBefore->IsForGpu || pBefore->pQueue->pContext != pContext ||
-                        pBefore->BeginTime.QuadPart > m_LastEnd;
-            }
-            if (IsNew)
-            {
-                pNext = pContext;
-                NextBegin = pJob->BeginTime.QuadPart;
-            }
+            pFound = pJob;
+            IsFoundFair = IsFair;
         }
     }
-    return pFound == NULL || (pNext != NULL && pNext->LastEnd < pFound->LastEnd) ? pNext : pFound;
+    return pFound != NULL ? pFound->pQueue->pContext : NULL;
 }
 
 // The contexts of Windows that one program has on this engine, at most.
@@ -789,19 +776,19 @@ NTSTATUS VioGpuHwQueues::ResetEngine(void)
     UINT Count = 0;
     UINT ContextId = 0;
     LONG Epoch = 0;
-    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    CONST VIOGPU3D_DEVICE *pDevice = NULL;
+    BOOLEAN IsRoom = TRUE;
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
     CONST VIOGPU_HW_CONTEXT *pCulprit = FindCulprit();
     if (pCulprit != NULL)
     {
         // It goes first. All the contexts of its device are lost with it: the host has one for them.
-        CONST VIOGPU3D_DEVICE *pDevice = pCulprit->pDevice;
+        pDevice = pCulprit->pDevice;
         ContextId = pDevice->ContextId;
         Epoch = pDevice->Epoch;
         Lost[Count++] = pCulprit->hRuntime;
-        Status = STATUS_SUCCESS;
-        for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+        for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues && IsRoom; pEntry = pEntry->Flink)
         {
             CONST VIOGPU_HW_CONTEXT *pContext = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext;
             BOOLEAN IsNew = pContext->pDevice == pDevice && pContext->hRuntime != NULL;
@@ -809,50 +796,37 @@ NTSTATUS VioGpuHwQueues::ResetEngine(void)
             {
                 IsNew = Lost[i] != pContext->hRuntime;
             }
-            if (IsNew && Count == VIOGPU_LOST_CONTEXTS)
-            {
-                Status = STATUS_UNSUCCESSFUL;
-                break;
-            }
-            if (IsNew)
+            IsRoom = !IsNew || Count < VIOGPU_LOST_CONTEXTS;
+            if (IsNew && IsRoom)
             {
                 Lost[Count++] = pContext->hRuntime;
             }
         }
-        if (NT_SUCCESS(Status))
+    }
+    BOOLEAN IsDone = pCulprit != NULL && IsRoom;
+    if (IsDone)
+    {
+        m_IsResetting = TRUE;
+        for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
         {
-            for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
-            {
-                VIOGPU_HW_QUEUE *pQueue = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry);
-                if (pQueue->pContext->pDevice == pDevice)
-                {
-                    DropQueue(pQueue);
-                }
-            }
-            TellFences();
-            // Windows takes none of the contexts as running any more. Those of the other programs still do, and the
-            // memory does not move under them: the engine that moves it waits for their jobs (IsOver).
-            for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
-            {
-                TellSuspended(CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext, TRUE);
-            }
-            m_IsHeld = TRUE;
-            Changed();
+            VIOGPU_HW_CONTEXT *pContext = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext;
+            pContext->IsLost = pContext->IsLost || pContext->pDevice == pDevice;
         }
     }
     KeReleaseSpinLock(&m_Lock, OldIrql);
     DbgPrint(TRACE_LEVEL_ERROR,
-             ("3D: %s context %u, %u contexts of Windows, status 0x%X\n", __FUNCTION__, ContextId, Count, Status));
-    if (!NT_SUCCESS(Status))
+             ("3D: %s context %u, %u contexts of Windows, done %d\n", __FUNCTION__, ContextId, Count, IsDone));
+    if (!IsDone)
     {
-        return Status;
+        return STATUS_UNSUCCESSFUL;
     }
 
-    // Nothing of it goes to the host after this.
+    // Nothing goes to the host after this.
     KeAcquireGuardedMutex(&m_Giving);
     KeReleaseGuardedMutex(&m_Giving);
     m_pAdapter->GetHost3D()->StopContext(ContextId, Epoch);
-    // They last until this returns: Windows destroys none while it resets their engine.
+    // Before the fences let the program go on: it would find its device in order, and take its work as done. The
+    // contexts last until this returns: Windows destroys none while it resets their engine.
     PDXGKRNL_INTERFACE pInterface = m_pAdapter->GetDxgkInterface();
     for (UINT i = 0; i < Count; i++)
     {
@@ -866,6 +840,31 @@ NTSTATUS VioGpuHwQueues::ResetEngine(void)
             DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s context %p, status 0x%X\n", __FUNCTION__, Lost[i], Told));
         }
     }
+
+    KeAcquireSpinLock(&m_Lock, &OldIrql);
+    for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+    {
+        VIOGPU_HW_QUEUE *pQueue = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry);
+        if (pQueue->pContext->IsLost)
+        {
+            DropQueue(pQueue);
+        }
+    }
+    // What still comes is told again: Windows refuses it, and what it had on its way ends.
+    for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+    {
+        CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext->IsLost = FALSE;
+    }
+    TellFences();
+    // Windows takes none of the contexts as running any more. Those of the other programs still do, and the memory does
+    // not move under them: the engine that moves it waits for their jobs (IsOver).
+    for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+    {
+        TellSuspended(CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext, TRUE);
+    }
+    m_IsHeld = TRUE;
+    Changed();
+    KeReleaseSpinLock(&m_Lock, OldIrql);
     return STATUS_SUCCESS;
 }
 
