@@ -69,6 +69,7 @@ class VioGpuCommands
     NTSTATUS CtxDestroy(UINT ctx_id);
     NTSTATUS CtxAttachResource(UINT ctx_id, UINT res_id, BOOLEAN attach);
     NTSTATUS Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size);
+    NTSTATUS Submit3DAsync(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size);
     NTSTATUS Submit3DFenced(UINT ctx_id,
                             INT ring,
                             _In_reads_bytes_(size) CONST VOID *commands,

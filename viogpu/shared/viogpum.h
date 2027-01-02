@@ -135,7 +135,8 @@ typedef struct _VIOGPU_ADAPTERINFO
         UINT HwQueuePresent : 1;
         UINT VideoNode : 1;
         UINT VideoEncodeNode : 1;
-        UINT Reserved : 17;
+        UINT StopCommands : 1; // VIOGPU_SET_STOP_COMMANDS
+        UINT Reserved : 16;
         UINT Contract : 8; // VIOGPU_CONTRACT_VERSION, at the end: the others may add flags after theirs
     } Flags;
     // A bit for each protocol the host has, 1 << its capset id, whether the driver knows it or not.
@@ -174,7 +175,23 @@ typedef struct _VIOGPU_CTX_INIT_REQ
     UINT CtxId; // out: the number of the context for the host
 } VIOGPU_CTX_INIT_REQ;
 #pragma pack()
+
+// Commands of the protocol that make the host stop what the context runs, for the driver to send, as they are, when the
+// device ends, and when its work has stuck an engine. The driver does not know the protocol, and the host goes on with
+// the work of a program that has ended. They go to the context itself, on no ring, before anything that waits for its
+// work, and once at most: the context is not to be used after them. They replace the ones given before, and with Size 0
+// there are none any more. After VIOGPU_CTX_INIT, on the same device.
+#define VIOGPU_SET_STOP_COMMANDS 0x201
+#define VIOGPU_STOP_COMMANDS_MAX 0x1000
+#pragma pack(1)
+typedef struct _VIOGPU_STOP_COMMANDS_REQ
+{
+    ULONG Size; // of Commands, in bytes, a multiple of 4
+    UCHAR Commands[ANYSIZE_ARRAY];
+} VIOGPU_STOP_COMMANDS_REQ;
+#pragma pack()
 C_ASSERT(sizeof(VIOGPU_CAPSET_REQ) == 20);
+C_ASSERT(FIELD_OFFSET(VIOGPU_STOP_COMMANDS_REQ, Commands) == 4);
 C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 
 // The private data with which a user-mode driver of viogpu3d asks for memory of the host (D3DKMTCreateAllocation2), for

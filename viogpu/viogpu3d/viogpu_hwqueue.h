@@ -46,8 +46,9 @@ struct VIOGPU_HW_CONTEXT
     VIOGPU3D_CONTEXT *pContext;
     CONST VIOGPU3D_DEVICE *pDevice;
     volatile LONG References;
-    // The jobs that were started and have not ended.
+    // The jobs that were started and have not ended, and when the last one ended, 0 for never.
     UINT Started;
+    LONGLONG LastEnd;
     // No other job starts. Windows waits for those that were started, when it was told that there are some.
     BOOLEAN IsSuspended;
     BOOLEAN IsAwaited;
@@ -80,7 +81,10 @@ struct VIOGPU_HW_QUEUE
 // what Windows does:
 // - the interrupts on a context or a queue name it by the handle that Windows gave, which it takes for an address;
 // - the device of a submission that is refused is lost;
-// - it reads how long the engine worked in the log only (DxgkDdiSetSchedulingLogBuffer).
+// - it reads how long the engine worked in the log only (DxgkDdiSetSchedulingLogBuffer);
+// - it resets the engine when none of its queues goes on for two seconds, and not when one alone is stuck;
+// - once the reset has succeeded, it stops the computer (bugcheck 0x119) for a suspended context that the driver has
+//   not told about, and for any interrupt on the engine until it has called DxgkDdiResumeHwEngine.
 //
 // A component of its adapter, with a thread, which gives the jobs to the host: Windows submits above PASSIVE_LEVEL.
 class VioGpuHwQueues : public VioGpuComponent
@@ -130,6 +134,10 @@ class VioGpuHwQueues : public VioGpuComponent
     BOOLEAN WaitIdle(ULONGLONG Deadline);
     void Reset(void);
     void Restart(void);
+    // The reset of this engine alone: the program that seems to hold it is lost, and the others go on. An error when
+    // there is none, or too many contexts of it: Windows then resets the adapter. At PASSIVE_LEVEL.
+    NTSTATUS ResetEngine(void);
+    void ResumeEngine(void);
 
   private:
     struct JOB
@@ -177,8 +185,9 @@ class VioGpuHwQueues : public VioGpuComponent
     void Drop(_In_ JOB *pJob);
     void DropAll(void);
     void DropQueue(_Inout_ VIOGPU_HW_QUEUE *pQueue);
+    VIOGPU_HW_CONTEXT *FindCulprit(void);
     void Changed(void);
-    void TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext);
+    void TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext, BOOLEAN Anyway = FALSE);
     void TellFences(void);
     void TellFault(_In_ CONST JOB *pJob);
     void Notify(_In_ DXGKARGCB_NOTIFY_INTERRUPT_DATA *pData);
@@ -210,6 +219,8 @@ class VioGpuHwQueues : public VioGpuComponent
     // IsOver said no.
     BOOLEAN m_IsAwaited;
     BOOLEAN m_IsReset;
+    // From ResetEngine to ResumeEngine: nothing starts, and Windows is told nothing.
+    BOOLEAN m_IsHeld;
     // The log, how many entries it has, and the next one, as in its header.
     DXGK_SCHEDULING_LOG_BUFFER *m_pLog;
     UINT m_LogCount;

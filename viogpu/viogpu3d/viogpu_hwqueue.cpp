@@ -62,6 +62,7 @@ void VioGpuHwQueues::Init(_In_ VioGpuAdapter *pAdapter)
     m_Queued = 0;
     m_IsAwaited = FALSE;
     m_IsReset = FALSE;
+    m_IsHeld = FALSE;
     m_pLog = NULL;
     m_LogCount = 0;
     m_LogNext.QuadPart = 0;
@@ -380,7 +381,7 @@ VioGpuHwQueues::JOB *VioGpuHwQueues::Take(void)
     JOB *pTaken = NULL;
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
-    for (LIST_ENTRY *pEntry = m_Waiting.Flink; pEntry != &m_Waiting && !m_IsReset; pEntry = pEntry->Flink)
+    for (LIST_ENTRY *pEntry = m_Waiting.Flink; pEntry != &m_Waiting && !m_IsReset && !m_IsHeld; pEntry = pEntry->Flink)
     {
         JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InWaiting);
         if (pJob->pQueue->pContext->IsSuspended)
@@ -445,6 +446,7 @@ void VioGpuHwQueues::End(_In_ JOB *pJob)
     Log(pContext);
     m_StartedCount--;
     pContext->Started--;
+    pContext->LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
 
     BOOLEAN IsNews = FALSE;
     while (!IsListEmpty(&pQueue->Jobs))
@@ -600,6 +602,7 @@ void VioGpuHwQueues::Restart(void)
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
     m_IsReset = FALSE;
+    m_IsHeld = FALSE;
     if (!IsListEmpty(&m_Queues))
     {
         TellFences();
@@ -612,9 +615,135 @@ void VioGpuHwQueues::Restart(void)
     KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
 }
 
-void VioGpuHwQueues::TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext)
+// The host does not tell which context holds its GPU. It is one of those that have waited the longest, and the one that
+// has not gone on for the longest time among them: those that the GPU works for in turn, as the desktop, have just
+// ended something. Were it another, Windows would reset the engine again.
+#define VIOGPU_STUCK_TOGETHER_MS 100
+VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
 {
-    if (!pContext->IsAwaited || pContext->Started != 0 || pContext->hRuntime == NULL)
+    LARGE_INTEGER Frequency;
+    KeQueryPerformanceCounter(&Frequency);
+    LONGLONG First = MAXLONGLONG;
+    for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
+    {
+        CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
+        if (pJob->IsStarted && !pJob->pQueue->IsDead)
+        {
+            First = min(First, pJob->BeginTime.QuadPart);
+        }
+    }
+    VIOGPU_HW_CONTEXT *pFound = NULL;
+    for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
+    {
+        CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
+        VIOGPU_HW_CONTEXT *pContext = pJob->pQueue->pContext;
+        if (pJob->IsStarted && !pJob->pQueue->IsDead &&
+            pJob->BeginTime.QuadPart - First <= Frequency.QuadPart * VIOGPU_STUCK_TOGETHER_MS / 1000 &&
+            (pFound == NULL || pContext->LastEnd < pFound->LastEnd))
+        {
+            pFound = pContext;
+        }
+    }
+    return pFound;
+}
+
+// The contexts of Windows that one program has on this engine, at most.
+#define VIOGPU_LOST_CONTEXTS 32
+NTSTATUS VioGpuHwQueues::ResetEngine(void)
+{
+    HANDLE Lost[VIOGPU_LOST_CONTEXTS];
+    UINT Count = 0;
+    UINT ContextId = 0;
+    LONG Epoch = 0;
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&m_Lock, &OldIrql);
+    CONST VIOGPU_HW_CONTEXT *pCulprit = FindCulprit();
+    if (pCulprit != NULL)
+    {
+        // It goes first. All the contexts of its device are lost with it: the host has one for them.
+        CONST VIOGPU3D_DEVICE *pDevice = pCulprit->pDevice;
+        ContextId = pDevice->ContextId;
+        Epoch = pDevice->Epoch;
+        Lost[Count++] = pCulprit->hRuntime;
+        Status = STATUS_SUCCESS;
+        for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+        {
+            CONST VIOGPU_HW_CONTEXT *pContext = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext;
+            BOOLEAN IsNew = pContext->pDevice == pDevice && pContext->hRuntime != NULL;
+            for (UINT i = 0; i < Count && IsNew; i++)
+            {
+                IsNew = Lost[i] != pContext->hRuntime;
+            }
+            if (IsNew && Count == VIOGPU_LOST_CONTEXTS)
+            {
+                Status = STATUS_UNSUCCESSFUL;
+                break;
+            }
+            if (IsNew)
+            {
+                Lost[Count++] = pContext->hRuntime;
+            }
+        }
+        if (NT_SUCCESS(Status))
+        {
+            for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+            {
+                VIOGPU_HW_QUEUE *pQueue = CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry);
+                if (pQueue->pContext->pDevice == pDevice)
+                {
+                    DropQueue(pQueue);
+                }
+            }
+            TellFences();
+            // Windows takes none of the contexts as running any more. Those of the other programs still do, and the
+            // memory does not move under them: the engine that moves it waits for their jobs (IsOver).
+            for (LIST_ENTRY *pEntry = m_Queues.Flink; pEntry != &m_Queues; pEntry = pEntry->Flink)
+            {
+                TellSuspended(CONTAINING_RECORD(pEntry, VIOGPU_HW_QUEUE, Entry)->pContext, TRUE);
+            }
+            m_IsHeld = TRUE;
+            Changed();
+        }
+    }
+    KeReleaseSpinLock(&m_Lock, OldIrql);
+    DbgPrint(TRACE_LEVEL_ERROR,
+             ("3D: %s context %u, %u contexts of Windows, status 0x%X\n", __FUNCTION__, ContextId, Count, Status));
+    if (!NT_SUCCESS(Status))
+    {
+        return Status;
+    }
+
+    // Nothing of it goes to the host after this.
+    KeAcquireGuardedMutex(&m_Giving);
+    KeReleaseGuardedMutex(&m_Giving);
+    m_pAdapter->GetHost3D()->StopContext(ContextId, Epoch);
+    // They last until this returns: Windows destroys none while it resets their engine.
+    PDXGKRNL_INTERFACE pInterface = m_pAdapter->GetDxgkInterface();
+    for (UINT i = 0; i < Count; i++)
+    {
+        DXGKARGCB_INVALIDATEHWCONTEXT Invalidate = {};
+        Invalidate.hAdapter = pInterface->DeviceHandle;
+        Invalidate.hHwContext = Lost[i];
+        Invalidate.Flags.CollateralDamage = i != 0;
+        NTSTATUS Told = pInterface->DxgkCbInvalidateHwContext(&Invalidate);
+        if (!NT_SUCCESS(Told))
+        {
+            DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s context %p, status 0x%X\n", __FUNCTION__, Lost[i], Told));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+void VioGpuHwQueues::ResumeEngine(void)
+{
+    Restart();
+}
+
+// With Anyway, even while its jobs run.
+void VioGpuHwQueues::TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext, BOOLEAN Anyway)
+{
+    if (!pContext->IsAwaited || (pContext->Started != 0 && !Anyway) || pContext->hRuntime == NULL || m_IsHeld)
     {
         return;
     }
@@ -626,8 +755,13 @@ void VioGpuHwQueues::TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext)
     Notify(&Data);
 }
 
+// What is not told while the engine is held is at ResumeEngine: one interrupt stands for all the fences.
 void VioGpuHwQueues::TellFences(void)
 {
+    if (m_IsHeld)
+    {
+        return;
+    }
     // The values first: Windows compares them when it handles the interrupt.
     KeMemoryBarrier();
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data = {};
@@ -637,8 +771,13 @@ void VioGpuHwQueues::TellFences(void)
 }
 
 // The host did not run it: its device is lost, and the engine goes on. As VioGpuEngine::NotifyAtInterruptLevel does.
+// While the engine is held, its program learns it from the host at its next submission.
 void VioGpuHwQueues::TellFault(_In_ CONST JOB *pJob)
 {
+    if (m_IsHeld)
+    {
+        return;
+    }
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data = {};
     Data.InterruptType = DXGK_INTERRUPT_HWQUEUE_PAGE_FAULTED;
     Data.HwQueuePageFaulted.FaultedFenceId = pJob->Value;

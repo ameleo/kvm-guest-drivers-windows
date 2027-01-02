@@ -82,6 +82,11 @@ static DXGKDDI_COMMITVIDPN VioGpu3DCommitVidPn;
 static DXGKDDI_SETVIDPNSOURCEVISIBILITY VioGpu3DSetVidPnSourceVisibility;
 static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
 static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
+static DXGKDDI_QUERYDEPENDENTENGINEGROUP VioGpu3DQueryDependentEngineGroup;
+static DXGKDDI_QUERYENGINESTATUS VioGpu3DQueryEngineStatus;
+static DXGKDDI_RESETENGINE VioGpu3DResetEngine;
+static DXGKDDI_RESETHWENGINE VioGpu3DResetHwEngine;
+static DXGKDDI_RESUMEHWENGINE VioGpu3DResumeHwEngine;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 static DXGKDDI_GET_CHILD_CONTAINER_ID VioGpu3DGetChildContainerId;
 static DXGKDDI_COLLECTDIAGNOSTICINFO VioGpu3DCollectDiagnosticInfo;
@@ -190,6 +195,11 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiSetVidPnSourceVisibility = VioGpu3DSetVidPnSourceVisibility;
     InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
     InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
+    InitialData.DxgkDdiQueryDependentEngineGroup = VioGpu3DQueryDependentEngineGroup;
+    InitialData.DxgkDdiQueryEngineStatus = VioGpu3DQueryEngineStatus;
+    InitialData.DxgkDdiResetEngine = VioGpu3DResetEngine;
+    InitialData.DxgkDdiResetHwEngine = VioGpu3DResetHwEngine;
+    InitialData.DxgkDdiResumeHwEngine = VioGpu3DResumeHwEngine;
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
     InitialData.DxgkDdiGetChildContainerId = VioGpu3DGetChildContainerId;
     InitialData.DxgkDdiCollectDiagnosticInfo = VioGpu3DCollectDiagnosticInfo;
@@ -328,6 +338,7 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
     Info.Flags.Wddm2 = 1;
     Info.Flags.HwQueues = pAdapter->GetHwQueues()->IsOn();
+    Info.Flags.StopCommands = 1;
     Info.Flags.Contract = VIOGPU_CONTRACT_VERSION;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
@@ -506,6 +517,8 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         // All the images for the screen are alike for the host, which shows any of them (VIOGPU_SHARED_FOR_SCREEN). The
         // user-mode driver says which ones can replace each other (CheckDirectFlipSupport).
         pDriverCaps->SupportDirectFlip = 1;
+        // Required from WDDM 1.2 (VioGpu3DResetHwEngine).
+        pDriverCaps->SupportPerEngineTDR = 1;
         // The engines, and contexts (DxgkDdiCreateContext).
         pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = GetNodeCount(hAdapter);
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
@@ -566,6 +579,9 @@ static NTSTATUS APIENTRY VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout
     ExInitializeFastMutex(&pDevice->Lock);
     pDevice->ContextId = 0;
     pDevice->Epoch = 0;
+    InitializeListHead(&pDevice->Entry);
+    pDevice->pStopCommands = NULL;
+    pDevice->StopSize = 0;
     pCreateDevice->hDevice = pDevice;
     return STATUS_SUCCESS;
 }
@@ -582,6 +598,7 @@ static NTSTATUS APIENTRY VioGpu3DDestroyDevice(_In_ CONST HANDLE hDevice)
     {
         pAdapter->GetHost3D()->DestroyContext(pDevice);
     }
+    delete[] pDevice->pStopCommands;
     delete pDevice;
     return STATUS_SUCCESS;
 }
@@ -1320,6 +1337,60 @@ static NTSTATUS APIENTRY VioGpu3DQueryCurrentFence(_In_ CONST HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+// Each engine is reset alone, or with the whole adapter.
+static NTSTATUS APIENTRY VioGpu3DQueryDependentEngineGroup(_In_ CONST HANDLE,
+                                                           _Inout_ DXGKARG_QUERYDEPENDENTENGINEGROUP *pQuery)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pQuery->NodeOrdinal));
+    pQuery->DependentNodeOrdinalMask = 1ULL << (pQuery->NodeOrdinal & 63);
+    return STATUS_SUCCESS;
+}
+
+// The threads that are the engines always answer, whatever the host does.
+static NTSTATUS APIENTRY VioGpu3DQueryEngineStatus(_In_ CONST HANDLE, _Inout_ DXGKARG_QUERYENGINESTATUS *pQuery)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pQuery->NodeOrdinal));
+    pQuery->EngineStatus.Value = 0;
+    pQuery->EngineStatus.Responsive = 1;
+    return STATUS_SUCCESS;
+}
+
+// Engine 0 and the one that moves the memory. Windows would submit again what the other programs have on engine 0,
+// which the host already runs, and it resets the adapter anyway when memory was moving. So this fails, which makes
+// Windows reset the adapter, as the documentation allows. It also calls this during such a reset, for any engine that
+// has work left, and whether the driver claims SupportPerEngineTDR or not, which is not documented.
+static NTSTATUS APIENTRY VioGpu3DResetEngine(_In_ CONST HANDLE, _Inout_ DXGKARG_RESETENGINE *pReset)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u refused\n", __FUNCTION__, pReset->NodeOrdinal));
+    return STATUS_UNSUCCESSFUL;
+}
+
+// The one with the hardware queues.
+static NTSTATUS APIENTRY VioGpu3DResetHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETHWENGINE *pReset)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pReset->NodeOrdinal));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    return pAdapter != NULL && pReset->NodeOrdinal == VIOGPU_HW_QUEUE_NODE ? pAdapter->GetHwQueues()->ResetEngine()
+                                                                           : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS APIENTRY VioGpu3DResumeHwEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESUMEHWENGINE *pResume)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node %u\n", __FUNCTION__, pResume->NodeOrdinal));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL || pResume->NodeOrdinal != VIOGPU_HW_QUEUE_NODE)
+    {
+        return STATUS_UNSUCCESSFUL;
+    }
+    pAdapter->GetHwQueues()->ResumeEngine();
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
     PAGED_CODE();
@@ -1331,6 +1402,8 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
         pAdapter->GetEngine()->Reset();
         pAdapter->GetHwQueues()->Reset();
         pAdapter->GetPagingEngine()->Reset();
+        // Every device is lost. The host would still go on with their work, and the next ones would wait for it.
+        pAdapter->GetHost3D()->StopContexts();
     }
     return STATUS_SUCCESS;
 }

@@ -79,6 +79,8 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Kept = FALSE;
     m_Epoch = 1;
     m_ContextIds.Init(1);
+    ExInitializeFastMutex(&m_ContextsLock);
+    InitializeListHead(&m_Contexts);
     m_PagingSpace.Init();
 }
 
@@ -289,6 +291,18 @@ NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                        (VIOGPU_CTX_INIT_REQ *)pData);
                 break;
             }
+        case VIOGPU_SET_STOP_COMMANDS:
+            {
+                if (Size < FIELD_OFFSET(VIOGPU_STOP_COMMANDS_REQ, Commands) || pEscape->hDevice == NULL)
+                {
+                    Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                Status = SetStopCommands(reinterpret_cast<VIOGPU3D_DEVICE *>(pEscape->hDevice),
+                                         (CONST VIOGPU_STOP_COMMANDS_REQ *)pData,
+                                         Size - FIELD_OFFSET(VIOGPU_STOP_COMMANDS_REQ, Commands));
+                break;
+            }
         case VIOGPU_RES_QUERY:
             {
                 if (Size < sizeof(VIOGPU_RES_INFO_REQ) || pEscape->hDevice == NULL)
@@ -380,6 +394,9 @@ NTSTATUS VioGpuHost3D::CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ V
             pDevice->ContextId = Id;
             pDevice->Epoch = Epoch;
             pRequest->CtxId = Id;
+            ExAcquireFastMutex(&m_ContextsLock);
+            InsertTailList(&m_Contexts, &pDevice->Entry);
+            ExReleaseFastMutex(&m_ContextsLock);
         }
         else if (Status == STATUS_IO_TIMEOUT)
         {
@@ -406,12 +423,116 @@ void VioGpuHost3D::DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice)
     if (pDevice->ContextId != 0)
     {
         BOOLEAN Gone = pDevice->Epoch != m_Epoch;
+        // First: the host waits for what a context runs before it ends it.
+        ExAcquireFastMutex(&m_ContextsLock);
+        Stop(pDevice);
+        RemoveEntryList(&pDevice->Entry);
+        ExReleaseFastMutex(&m_ContextsLock);
         NTSTATUS Status = Gone ? STATUS_SUCCESS : m_pAdapter->GetCommands()->CtxDestroy(pDevice->ContextId);
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("3D: %s context %u, gone already %d, status 0x%X\n", __FUNCTION__, pDevice->ContextId, Gone, Status));
         pDevice->ContextId = 0;
     }
     ExReleaseFastMutex(&pDevice->Lock);
+}
+
+// Size bytes at most follow the header.
+NTSTATUS VioGpuHost3D::SetStopCommands(_Inout_ VIOGPU3D_DEVICE *pDevice,
+                                       _In_ CONST VIOGPU_STOP_COMMANDS_REQ *pRequest,
+                                       UINT Size)
+{
+    PAGED_CODE();
+
+    UINT Count = pRequest->Size;
+    if (Count > Size || Count > VIOGPU_STOP_COMMANDS_MAX || Count % sizeof(ULONG) != 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    UCHAR *pCommands = NULL;
+    if (Count != 0)
+    {
+        pCommands = new (PagedPool) UCHAR[Count];
+        if (pCommands == NULL)
+        {
+            return STATUS_NO_MEMORY;
+        }
+        RtlCopyMemory(pCommands, pRequest->Commands, Count);
+    }
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&pDevice->Lock);
+    if (pDevice->ContextId != 0)
+    {
+        ExAcquireFastMutex(&m_ContextsLock);
+        UCHAR *pBefore = pDevice->pStopCommands;
+        pDevice->pStopCommands = pCommands;
+        pDevice->StopSize = Count;
+        ExReleaseFastMutex(&m_ContextsLock);
+        pCommands = pBefore;
+        Status = STATUS_SUCCESS;
+    }
+    ExReleaseFastMutex(&pDevice->Lock);
+    delete[] pCommands;
+    return Status;
+}
+
+// How long these commands may wait for room on their way to the host: Windows gives a reset of the adapter five
+// seconds, for all the contexts, then stops the computer (TdrDdiDelay).
+#define VIOGPU_STOP_ROOM_MS 20
+
+// For the owner of m_ContextsLock.
+void VioGpuHost3D::Stop(_Inout_ VIOGPU3D_DEVICE *pDevice)
+{
+    PAGED_CODE();
+
+    if (pDevice->pStopCommands == NULL)
+    {
+        return;
+    }
+    if (pDevice->Epoch == m_Epoch)
+    {
+        ULONGLONG Deadline = KeQueryInterruptTime() + VIOGPU_STOP_ROOM_MS * 10000ULL;
+        NTSTATUS Status = m_pAdapter->GetCommands()->Until(Deadline).Submit3DAsync(pDevice->ContextId,
+                                                                                 pDevice->pStopCommands,
+                                                                                 pDevice->StopSize);
+        DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
+                 ("3D: %s context %u, %u bytes, status 0x%X\n",
+                  __FUNCTION__,
+                  pDevice->ContextId,
+                  pDevice->StopSize,
+                  Status));
+    }
+    delete[] pDevice->pStopCommands;
+    pDevice->pStopCommands = NULL;
+    pDevice->StopSize = 0;
+}
+
+void VioGpuHost3D::StopContext(UINT ContextId, LONG Epoch)
+{
+    PAGED_CODE();
+
+    ExAcquireFastMutex(&m_ContextsLock);
+    for (LIST_ENTRY *pEntry = m_Contexts.Flink; pEntry != &m_Contexts; pEntry = pEntry->Flink)
+    {
+        VIOGPU3D_DEVICE *pDevice = CONTAINING_RECORD(pEntry, VIOGPU3D_DEVICE, Entry);
+        if (pDevice->ContextId == ContextId && pDevice->Epoch == Epoch)
+        {
+            Stop(pDevice);
+            break;
+        }
+    }
+    ExReleaseFastMutex(&m_ContextsLock);
+}
+
+void VioGpuHost3D::StopContexts(void)
+{
+    PAGED_CODE();
+
+    ExAcquireFastMutex(&m_ContextsLock);
+    for (LIST_ENTRY *pEntry = m_Contexts.Flink; pEntry != &m_Contexts; pEntry = pEntry->Flink)
+    {
+        Stop(CONTAINING_RECORD(pEntry, VIOGPU3D_DEVICE, Entry));
+    }
+    ExReleaseFastMutex(&m_ContextsLock);
 }
 
 // A context of another epoch is gone, and its number may be that of a new one.

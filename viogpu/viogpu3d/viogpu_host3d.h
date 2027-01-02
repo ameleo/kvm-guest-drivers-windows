@@ -138,6 +138,11 @@ class VioGpuHost3D : public VioGpuComponent
     // Ends the context a device has on the host, if it has one.
     void DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice);
 
+    // Has the host stop what a context runs, or what each one does, when its program told how. It does not wait for it:
+    // how long it takes depends on the work.
+    void StopContext(UINT ContextId, LONG Epoch);
+    void StopContexts(void);
+
     // Gives the host commands of a program for a context of this epoch, on one of its rings, or on none when Ring is
     // negative. Done runs once the host has finished them, at DISPATCH_LEVEL or below, and never when this fails.
     NTSTATUS Submit(UINT ContextId,
@@ -167,6 +172,10 @@ class VioGpuHost3D : public VioGpuComponent
     }
     NTSTATUS GetCapset(_In_ CONST VIOGPU_CAPSET_REQ *pRequest);
     NTSTATUS CreateContext(_Inout_ VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_CTX_INIT_REQ *pRequest);
+    NTSTATUS SetStopCommands(_Inout_ VIOGPU3D_DEVICE *pDevice,
+                             _In_ CONST VIOGPU_STOP_COMMANDS_REQ *pRequest,
+                             UINT Size);
+    void Stop(_Inout_ VIOGPU3D_DEVICE *pDevice);
     NTSTATUS QueryMemory(_In_ CONST VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest);
     VIOGPU_OPEN_ALLOCATION *AcquireOpen(_In_ CONST VIOGPU3D_DEVICE *pDevice,
                                         D3DKMT_HANDLE Handle,
@@ -193,4 +202,7 @@ class VioGpuHost3D : public VioGpuComponent
     // Changes when the device closes: the host then forgets every context, so one of another epoch is gone.
     volatile LONG m_Epoch;
     VioGpuIdr m_ContextIds;
+    // The devices with a context (VIOGPU3D_DEVICE::Entry). Taken after the lock of a device.
+    FAST_MUTEX m_ContextsLock;
+    LIST_ENTRY m_Contexts;
 };

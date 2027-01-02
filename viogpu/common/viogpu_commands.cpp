@@ -277,6 +277,19 @@ NTSTATUS VioGpuCommands::Submit3D(UINT ctx_id, _In_reads_bytes_(size) CONST VOID
     return SendAndWait(m_pCtrl, vbuf, 0, NULL, 0);
 }
 
+// Gives a context commands, and does not wait.
+NTSTATUS VioGpuCommands::Submit3DAsync(UINT ctx_id, _In_reads_bytes_(size) CONST VOID *commands, ULONG size)
+{
+    PAGED_CODE();
+
+    PGPU_VBUFFER vbuf;
+    if (AllocSubmit(&vbuf, ctx_id, commands, size) == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return Send(m_pCtrl, vbuf);
+}
+
 // Gives a context commands, on one of its rings, or on none when ring is negative, and does not wait: complete runs
 // once the host has finished them, as for VioGpuQueue::Send. It never runs when this fails.
 NTSTATUS VioGpuCommands::Submit3DFenced(UINT ctx_id,

@@ -234,6 +234,11 @@ struct VIOGPU3D_DEVICE
     FAST_MUTEX Lock;
     UINT ContextId;
     LONG Epoch;
+    // While it has a context: its place among those of the adapter, and the commands that stop it, NULL for none
+    // (VIOGPU_SET_STOP_COMMANDS). Under VioGpuHost3D::m_ContextsLock.
+    LIST_ENTRY Entry;
+    UCHAR *pStopCommands;
+    UINT StopSize;
 };
 
 // A context Windows makes on a device. It is not one of the host.
