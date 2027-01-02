@@ -83,6 +83,7 @@ static DXGKDDI_SETVIDPNSOURCEVISIBILITY VioGpu3DSetVidPnSourceVisibility;
 static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
 static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
+static DXGKDDI_GET_CHILD_CONTAINER_ID VioGpu3DGetChildContainerId;
 
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
@@ -178,6 +179,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiResetFromTimeout = VioGpu3DResetFromTimeout;
     InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
+    InitialData.DxgkDdiGetChildContainerId = VioGpu3DGetChildContainerId;
 
     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
     if (!NT_SUCCESS(Status))
@@ -1299,6 +1301,17 @@ static NTSTATUS APIENTRY VioGpu3DUpdateMonitorLinkInfo(_In_ CONST HANDLE,
     pUpdate->MonitorLinkInfo.Capabilities.Value = 0;
     RtlZeroMemory(&pUpdate->MonitorLinkInfo.DitheringSupport, sizeof(pUpdate->MonitorLinkInfo.DitheringSupport));
     return STATUS_SUCCESS;
+}
+
+// What makes one device of a monitor and of what it contains. Windows has made the identifier from the EDID and the
+// target: a scanout has none of its own, so that one stands.
+static NTSTATUS APIENTRY VioGpu3DGetChildContainerId(_In_ PVOID,
+                                                     _In_ ULONG ChildUid,
+                                                     _Inout_ PDXGK_CHILD_CONTAINER_ID)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s target %u\n", __FUNCTION__, ChildUid));
+    return ChildUid < MAX_CHILDREN ? STATUS_MONITOR_NO_DESCRIPTOR : STATUS_INVALID_PARAMETER;
 }
 #pragma code_seg(pop)
 
