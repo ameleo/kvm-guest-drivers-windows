@@ -59,6 +59,7 @@ void VioGpuScreen::Init(_In_ VioGpuAdapter *pAdapter)
     }
     m_Named = 0;
     m_Whole = 0;
+    m_Change = 0;
     KeInitializeSpinLock(&m_Lock);
     RtlZeroMemory(m_Dirty, sizeof(m_Dirty));
     KeInitializeGuardedMutex(&m_Mutex);

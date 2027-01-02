@@ -64,6 +64,11 @@ class VioGpuScreen : public VioGpuComponent
     void SetSourcePrimary(UINT SourceId, _In_ CONST VioGpuAllocation *pPrimary);
     // To be shown whole again, a source or all (D3DDDI_ID_ALL). At any IRQL.
     void Refresh(UINT SourceId);
+    // A number for a change of the link of a display, never 0 and never the same.
+    ULONGLONG GetNextChange(void)
+    {
+        return (ULONGLONG)InterlockedIncrement64(&m_Change);
+    }
     // The pixels of the surface at this address changed in Rect. At DISPATCH_LEVEL or below.
     void Changed(PHYSICAL_ADDRESS Address, _In_ CONST RECT *pRect);
 
@@ -98,6 +103,7 @@ class VioGpuScreen : public VioGpuComponent
     volatile LONG64 m_PresentId[MAX_VIEWS];
     volatile LONG m_Named;
     volatile LONG m_Whole;
+    volatile LONG64 m_Change;
     // Per source, what changed, empty for nothing, under the lock.
     KSPIN_LOCK m_Lock;
     RECT m_Dirty[MAX_VIEWS];
