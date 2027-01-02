@@ -113,6 +113,10 @@ static DXGKDDI_SETSCHEDULINGLOGBUFFER VioGpu3DSetSchedulingLogBuffer;
 
 // Windows refuses a driver of a later version than its own, and gives the programs what both know: the latest version
 // that this Windows has, from 2.9 on. With an earlier one, DxgkInitialize fails.
+//
+// The registry may ask for an earlier one, to find what a version changes: the DWORD WddmVersion under Parameters in
+// the key of the driver's service, 0x2900, 0x3000, 0x3100 or 0x3200. It is for all the cards, as Windows wants.
+static ULONG g_LatestVersion = MAXULONG;
 struct WDDM_VERSION
 {
     ULONG Build;
@@ -133,9 +137,12 @@ static WDDM_VERSION GetVersion(void)
     UINT i = ARRAYSIZE(Versions) - 1;
     if (NT_SUCCESS(RtlGetVersion(&Windows)))
     {
-        for (i = 0; Windows.dwBuildNumber < Versions[i].Build;)
+        for (i = 0; i < ARRAYSIZE(Versions) - 1; i++)
         {
-            i++;
+            if (Windows.dwBuildNumber >= Versions[i].Build && (ULONG)Versions[i].Version <= g_LatestVersion)
+            {
+                break;
+            }
         }
     }
     return Versions[i];
@@ -146,10 +153,41 @@ static WDDM_VERSION GetVersion(void)
 #pragma code_seg(push)
 #pragma code_seg("INIT")
 
+static void ReadLatestVersion(_In_ CONST UNICODE_STRING *pRegistryPath)
+{
+    PAGED_CODE();
+
+    // The path may have no zero at its end.
+    SIZE_T Length = pRegistryPath->Length / sizeof(WCHAR);
+    WCHAR *pPath = new (PagedPool) WCHAR[Length + 1];
+    if (pPath == NULL)
+    {
+        return;
+    }
+    RtlCopyMemory(pPath, pRegistryPath->Buffer, Length * sizeof(WCHAR));
+    pPath[Length] = 0;
+    ULONG Default = MAXULONG;
+    RTL_QUERY_REGISTRY_TABLE Query[3] = {};
+    Query[0].Flags = RTL_QUERY_REGISTRY_SUBKEY;
+    Query[0].Name = (PWSTR)L"Parameters";
+    Query[1].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    Query[1].Name = (PWSTR)L"WddmVersion";
+    Query[1].EntryContext = &g_LatestVersion;
+    Query[1].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    Query[1].DefaultData = &Default;
+    Query[1].DefaultLength = sizeof(Default);
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, pPath, Query, NULL, NULL)))
+    {
+        g_LatestVersion = MAXULONG;
+    }
+    delete[] pPath;
+}
+
 extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
 {
     PAGED_CODE();
     VioGpuDodStartTraces(pDriverObject, pRegistryPath);
+    ReadLatestVersion(pRegistryPath);
 
     DbgPrint(TRACE_LEVEL_FATAL,
              ("---> viogpu3d build on %s %s, WDDM 0x%X\n", __DATE__, __TIME__, (UINT)GetVersion().Version));
