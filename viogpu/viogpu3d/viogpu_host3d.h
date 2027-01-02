@@ -123,7 +123,8 @@ class VioGpuHost3D : public VioGpuComponent
     // Windows has put the memory at this place of the shared memory, or taken it away (-1).
     void MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place);
     // Copies a part of such memory, whose place is Place for the time of the copy, to or from the pages of the guest
-    // that stand for it while it is not there.
+    // that stand for it while it is not there. What came back from the guest stays at its place until Windows tells it
+    // (MoveTo): the programs may already look there.
     void Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
                   LONGLONG Place,
                   ULONGLONG Offset,
@@ -213,6 +214,7 @@ class VioGpuHost3D : public VioGpuComponent
                                         _Out_ DXGKARGCB_RELEASEHANDLEDATA *pRelease);
     void ReleaseOpen(_In_ CONST DXGKARGCB_RELEASEHANDLEDATA *pRelease);
     NTSTATUS MoveToLocked(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place);
+    BOOLEAN EndArrival(_In_opt_ CONST VIOGPU_MEMORY *pMemory);
     static MEMORY_CACHING_TYPE CacheOf(ULONG Info);
 
     struct CAPSET
@@ -238,4 +240,8 @@ class VioGpuHost3D : public VioGpuComponent
     // The devices with a context (VIOGPU3D_DEVICE::Entry). Taken after the lock of a device.
     FAST_MUTEX m_ContextsLock;
     LIST_ENTRY m_Contexts;
+    // The memory that Transfer has left at its place, and that Windows has not told to be there yet, NULL for none. The
+    // lock is taken before the one of a memory.
+    FAST_MUTEX m_ArrivingLock;
+    VIOGPU_MEMORY *m_pArriving;
 };

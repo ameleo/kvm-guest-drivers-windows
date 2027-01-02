@@ -82,6 +82,8 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_HasCardSize = FALSE;
     ExInitializeFastMutex(&m_ContextsLock);
     InitializeListHead(&m_Contexts);
+    ExInitializeFastMutex(&m_ArrivingLock);
+    m_pArriving = NULL;
     m_PagingSpace.Init();
 }
 
@@ -671,6 +673,12 @@ void VioGpuHost3D::DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory)
 {
     PAGED_CODE();
 
+    ExAcquireFastMutex(&m_ArrivingLock);
+    if (m_pArriving == pMemory)
+    {
+        m_pArriving = NULL;
+    }
+    ExReleaseFastMutex(&m_ArrivingLock);
     ExAcquireFastMutex(&pMemory->Lock);
     if (pMemory->ResourceId != 0)
     {
@@ -786,9 +794,32 @@ NTSTATUS VioGpuHost3D::QueryMemory(_In_ CONST VIOGPU3D_DEVICE *pDevice, _Inout_ 
     return pOpen != NULL ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
+// Something is to be done with pMemory, NULL for any: whether it is the one that was arriving. Windows tells the place
+// of a memory right after its copies, so another one that was arriving never will, and its place may go to this one: it
+// is taken away from there.
+BOOLEAN VioGpuHost3D::EndArrival(_In_opt_ CONST VIOGPU_MEMORY *pMemory)
+{
+    PAGED_CODE();
+
+    ExAcquireFastMutex(&m_ArrivingLock);
+    VIOGPU_MEMORY *pArriving = m_pArriving;
+    m_pArriving = NULL;
+    BOOLEAN IsSame = pArriving != NULL && pArriving == pMemory;
+    if (pArriving != NULL && !IsSame)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s resource %u was not told there\n", __FUNCTION__, pArriving->ResourceId));
+        ExAcquireFastMutex(&pArriving->Lock);
+        MoveToLocked(pArriving, -1);
+        ExReleaseFastMutex(&pArriving->Lock);
+    }
+    ExReleaseFastMutex(&m_ArrivingLock);
+    return IsSame;
+}
+
 void VioGpuHost3D::MoveTo(_Inout_ VIOGPU_MEMORY *pMemory, LONGLONG Place)
 {
     PAGED_CODE();
+    EndArrival(pMemory);
     ExAcquireFastMutex(&pMemory->Lock);
     MoveToLocked(pMemory, Place);
     ExReleaseFastMutex(&pMemory->Lock);
@@ -943,7 +974,9 @@ void VioGpuHost3D::CloseRows(VIOGPU_MEMORY *pMemory, CONST VIOGPU_ROWS *pRows)
 }
 
 // Windows tells the eviction before the copy to the guest, and the place after the copy from it: the memory is nowhere
-// in both, but the place is its own, and the host shows it there for the time of the copy.
+// in both, but the place is its own, and the host shows it there for the time of the copy. After the copy from the
+// guest it stays there: Windows gives the place back to the programs before the driver is told, and they would read
+// zeros, and lose what they write.
 void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
                             LONGLONG Place,
                             ULONGLONG Offset,
@@ -956,6 +989,7 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
 
     LARGE_INTEGER Frequency;
     LARGE_INTEGER Begin = KeQueryPerformanceCounter(&Frequency);
+    BOOLEAN IsArriving = EndArrival(ToGuest ? NULL : pMemory);
     NTSTATUS Status = PageCount != 0 && PageCount == Size >> PAGE_SHIFT ? STATUS_SUCCESS : STATUS_NOT_FOUND;
     ExAcquireFastMutex(&pMemory->Lock);
     if (NT_SUCCESS(Status) &&
@@ -988,12 +1022,22 @@ void VioGpuHost3D::Transfer(_Inout_ VIOGPU_MEMORY *pMemory,
             KeMemoryBarrier();
             MmUnmapIoSpace(pHost, (SIZE_T)Size);
         }
-        if (Before != Place)
+        if (!ToGuest && Before < 0 && NT_SUCCESS(Status))
+        {
+            IsArriving = TRUE;
+        }
+        else if (Before != Place)
         {
             MoveToLocked(pMemory, Before);
         }
     }
     ExReleaseFastMutex(&pMemory->Lock);
+    if (IsArriving)
+    {
+        ExAcquireFastMutex(&m_ArrivingLock);
+        m_pArriving = pMemory;
+        ExReleaseFastMutex(&m_ArrivingLock);
+    }
     LARGE_INTEGER End = KeQueryPerformanceCounter(NULL);
     DbgPrint(NT_SUCCESS(Status) ? TRACE_LEVEL_WARNING : TRACE_LEVEL_ERROR,
              ("3D: %s resource %u, %I64u bytes at %I64u %s, cache %d, status 0x%X, %I64d us\n",
