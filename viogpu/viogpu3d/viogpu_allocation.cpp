@@ -392,6 +392,11 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
             pInfo->PreferredSegment.SegmentId1 = VIOGPU_SEGMENT_SHARED;
             pInfo->SupportedReadSegmentSet |= 1 << (VIOGPU_SEGMENT_SCREEN - 1);
         }
+        else
+        {
+            // Wanted with CpuVisible. Nothing goes there.
+            pInfo->SupportedReadSegmentSet |= 1 << (VIOGPU_SEGMENT_NONE - 1);
+        }
         pInfo->SupportedWriteSegmentSet = pInfo->SupportedReadSegmentSet;
         // For a program to lock it. None locks an image for the screen: being in a segment that the processor sees is
         // enough for Windows. And with direct flips Windows makes these images shareable, which it refuses together

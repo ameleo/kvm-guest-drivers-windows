@@ -102,6 +102,8 @@ static DXGKDDI_SETSCHEDULINGLOGBUFFER VioGpu3DSetSchedulingLogBuffer;
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
 #define APERTURE_SEGMENT_SIZE    0x40000000LL
+// The one that holds nothing, before it (VIOGPU_SEGMENT_NONE).
+#define NONE_SEGMENT_ADDRESS     (APERTURE_SEGMENT_ADDRESS - PAGE_SIZE)
 // The memory shared with the host, after it, then the one the processor does not see. The address is the driver's
 // choice too.
 #define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
@@ -299,7 +301,7 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     {
         pAdapter->GetHost3D()->GetSegmentSizes(&Sizes);
     }
-    pSegmentInfo->NbSegment = Sizes.Shared == 0 ? 1 : VIOGPU_SEGMENT_SCREEN;
+    pSegmentInfo->NbSegment = Sizes.Shared == 0 ? 1 : VIOGPU_SEGMENTS;
     if (pSegment == NULL)
     {
         return STATUS_SUCCESS;
@@ -359,6 +361,15 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS + (LONGLONG)pAdapter->GetHost3D()->GetSharedSize();
         pSegment->Size = (SIZE_T)Sizes.Card;
         pSegment->CommitLimit = pSegment->Size;
+
+        // Less than a page may be committed, so nothing. With 0, Windows takes the size instead.
+        pSegment = (DXGK_SEGMENTDESCRIPTOR4 *)(pSegments + (VIOGPU_SEGMENT_NONE - 1) * Stride);
+        RtlZeroMemory(pSegment, sizeof(*pSegment));
+        pSegment->Flags.Aperture = TRUE;
+        pSegment->Flags.CacheCoherent = TRUE;
+        pSegment->BaseAddress.QuadPart = NONE_SEGMENT_ADDRESS;
+        pSegment->Size = PAGE_SIZE;
+        pSegment->CommitLimit = 1;
     }
     return STATUS_SUCCESS;
 }

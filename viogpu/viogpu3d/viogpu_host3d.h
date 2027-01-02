@@ -54,6 +54,14 @@ struct VIOGPU_OPEN_ALLOCATION;
 #define VIOGPU_SEGMENT_SHARED 2
 #define VIOGPU_SEGMENT_CARD   3
 #define VIOGPU_SEGMENT_SCREEN 4
+// An aperture segment that holds nothing. From WDDM 3.0 on, Windows refuses an allocation that a program may lock when
+// it supports no aperture segment. The documentation asks for it only for memory that the processor does not see. The
+// reason is to have a place for it in the memory of the guest. But the host does not read that memory, and Windows
+// would put pictures there as soon as the shared memory is full. So they support this segment, whose CommitLimit lets
+// Windows place nothing in it: it goes on with the others, as before. The documentation speaks of a single aperture
+// segment, and Windows 11 24H2 takes several.
+#define VIOGPU_SEGMENT_NONE   5
+#define VIOGPU_SEGMENTS       VIOGPU_SEGMENT_NONE
 struct VIOGPU_SEGMENT_SIZES
 {
     ULONGLONG Shared;
