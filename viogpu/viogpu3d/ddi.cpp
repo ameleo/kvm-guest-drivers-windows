@@ -769,25 +769,34 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE hAdapter,
     }
     // The name stays empty, but for an engine of another type.
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    if (Node == VIOGPU_HW_QUEUE_NODE)
+    // An adapter has exactly one 3D engine, the one that does its 3D work (DXGK_ENGINE_TYPE), and the Task Manager shows
+    // it as such. With hardware queues it is theirs, and little more than the presents stays on engine 0.
+    BOOLEAN HasQueues = GetNodeCount(hAdapter) > VIOGPU_HW_QUEUE_NODE;
+    switch (Node)
     {
-        // The same GPU as engine 0.
-        static CONST WCHAR Name[] = L"3D queues";
+        case VIOGPU_NODE_PAGING:
+            pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_COPY;
+            break;
+        case VIOGPU_HW_QUEUE_NODE:
+            pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+            break;
+        case VIOGPU_VIDEO_NODE:
+            pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_DECODE;
+            break;
+        case VIOGPU_VIDEO_ENCODE_NODE:
+            pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_VIDEO_ENCODE;
+            break;
+        default:
+            pGetNodeMetadata->EngineType = HasQueues ? DXGK_ENGINE_TYPE_OTHER : DXGK_ENGINE_TYPE_3D;
+            break;
+    }
+    if (pGetNodeMetadata->EngineType == DXGK_ENGINE_TYPE_OTHER)
+    {
+        static CONST WCHAR Name[] = L"Present";
         C_ASSERT(sizeof(Name) <= sizeof(pGetNodeMetadata->FriendlyName));
-        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_OTHER;
         RtlCopyMemory(pGetNodeMetadata->FriendlyName, Name, sizeof(Name));
-        pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
     }
-    else if (Node == VIOGPU_VIDEO_NODE || Node == VIOGPU_VIDEO_ENCODE_NODE)
-    {
-        pGetNodeMetadata->EngineType = Node == VIOGPU_VIDEO_NODE ? DXGK_ENGINE_TYPE_VIDEO_DECODE
-                                                                 : DXGK_ENGINE_TYPE_VIDEO_ENCODE;
-        pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
-    }
-    else
-    {
-        pGetNodeMetadata->EngineType = Node == VIOGPU_NODE_PAGING ? DXGK_ENGINE_TYPE_COPY : DXGK_ENGINE_TYPE_3D;
-    }
+    pGetNodeMetadata->Flags.ContextSchedulingSupported = Node >= VIOGPU_HW_QUEUE_NODE;
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     return STATUS_SUCCESS;
 }
