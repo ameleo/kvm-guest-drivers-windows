@@ -258,6 +258,8 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
         // Not said to be preserved: Windows then takes what is there to the memory of the guest before a sleep, which
         // takes the shared memory away while the programs still run, and brings it back after.
         pSegment->Flags.CpuVisible = TRUE;
+        // The images for the screen are there, and the host shows them from there.
+        pSegment->Flags.DirectFlip = TRUE;
         pSegment->BaseAddress.QuadPart = SHARED_SEGMENT_ADDRESS;
         pSegment->CpuTranslatedAddress = pAdapter->GetHost3D()->GetSharedAddress();
         pSegment->Size = (SIZE_T)SharedSize;
@@ -443,6 +445,10 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
         // Required from WDDM 1.3.
         pDriverCaps->FlipCaps.FlipIndependent = 1;
+        // Required from WDDM 1.2: the image of a program takes the place of the desktop on the screen, without a copy.
+        // All the images for the screen are alike for the host, which shows any of them (VIOGPU_SHARED_FOR_SCREEN). The
+        // user-mode driver says which ones can replace each other (CheckDirectFlipSupport).
+        pDriverCaps->SupportDirectFlip = 1;
         // The engines, and contexts (DxgkDdiCreateContext).
         pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODES;
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
