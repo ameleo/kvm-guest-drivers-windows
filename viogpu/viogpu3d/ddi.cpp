@@ -1329,12 +1329,35 @@ static ULONG GetUntouchedSources(_In_ VioGpuAdapter *pAdapter, _In_ CONST DXGKAR
     return Untouched;
 }
 
+// The source of the path to a target, as a bit, 0 without one.
+static ULONG GetSourceBit(_In_ VioGpuAdapter *pAdapter, D3DKMDT_HVIDPN hVidPn, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
+{
+    PAGED_CODE();
+
+    CONST DXGK_VIDPN_INTERFACE *pVidPn = NULL;
+    CONST DXGK_VIDPNTOPOLOGY_INTERFACE *pTopology = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY hTopology = NULL;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId = D3DDDI_ID_UNINITIALIZED;
+    if (!NT_SUCCESS(pAdapter->GetDxgkInterface()->DxgkCbQueryVidPnInterface(hVidPn,
+                                                                            DXGK_VIDPN_INTERFACE_VERSION_V1,
+                                                                            &pVidPn)) ||
+        !NT_SUCCESS(pVidPn->pfnGetTopology(hVidPn, &hTopology, &pTopology)) ||
+        !NT_SUCCESS(pTopology->pfnGetPathSourceFromTarget(hTopology, TargetId, &SourceId)))
+    {
+        return 0;
+    }
+    return SourceId < pAdapter->GetController()->GetSourceCount() ? 1UL << SourceId : 0;
+}
+
 // Takes the place of DxgkDdiCommitVidPn, which Windows then no longer calls. The documentation does not tell that the
 // desktop needs it from WDDM 3.2 on. There, the window manager sets a mode with an image that it destroys at once,
 // before its own. Without this function, Windows takes that image as the one on the display, turns the source off with
 // it, and refuses the images that follow (STATUS_GRAPHICS_SETDISPLAYMODE_REQUIRED): the displays flicker without end.
 //
 // It names no primary: the image comes with a flip, or with DxgkDdiSetVidPnSourceAddress.
+//
+// A display that cannot be set is told by the state of its path, and does not keep the others from being set nor the
+// call from succeeding, as the documentation asks.
 static NTSTATUS APIENTRY VioGpu3DSetTimingsFromVidPn(_In_ CONST HANDLE hAdapter,
                                                      _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *pSetTimings)
 {
@@ -1352,18 +1375,26 @@ static NTSTATUS APIENTRY VioGpu3DSetTimingsFromVidPn(_In_ CONST HANDLE hAdapter,
     Commit.MonitorConnectivityChecks = D3DKMDT_MCC_IGNORE;
     Commit.AffectedVidPnSourceId = D3DDDI_ID_ALL;
     NTSTATUS Status = STATUS_SUCCESS;
-    if (Untouched == 0)
+    BOOLEAN IsTogether = Untouched == 0;
+    if (IsTogether)
     {
-        // Together, for a display that goes from a source to another.
+        // For a display that goes from a source to another.
         Status = VioGpuDodCommitVidPn(hAdapter, &Commit);
         pAdapter->GetScreen()->Refresh(D3DDDI_ID_ALL);
+        IsTogether = NT_SUCCESS(Status);
     }
-    for (UINT i = 0; Untouched != 0 && i < pAdapter->GetController()->GetSourceCount() && NT_SUCCESS(Status); i++)
+    ULONG Failed = 0;
+    for (UINT i = 0; i < pAdapter->GetController()->GetSourceCount() && !IsTogether; i++)
     {
         if ((Untouched & (1UL << i)) == 0)
         {
             Commit.AffectedVidPnSourceId = i;
-            Status = VioGpuDodCommitVidPn(hAdapter, &Commit);
+            NTSTATUS SourceStatus = VioGpuDodCommitVidPn(hAdapter, &Commit);
+            if (!NT_SUCCESS(SourceStatus))
+            {
+                Status = SourceStatus;
+                Failed |= 1UL << i;
+            }
             pAdapter->GetScreen()->Refresh(i);
         }
     }
@@ -1372,21 +1403,24 @@ static NTSTATUS APIENTRY VioGpu3DSetTimingsFromVidPn(_In_ CONST HANDLE hAdapter,
     for (UINT i = 0; i < pSetTimings->PathCount; i++)
     {
         DXGK_SET_TIMING_PATH_INFO *pPath = &pSetTimings->pSetTimingPathInfo[i];
+        BOOLEAN IsSet =
+            Failed == 0 || (Failed & GetSourceBit(pAdapter, pSetTimings->hFunctionalVidPn, pPath->VidPnTargetId)) == 0;
         DbgPrint(TRACE_LEVEL_WARNING,
-                 ("3D: %s target %u, update %u, active %u, untouched sources 0x%X, status 0x%X\n",
+                 ("3D: %s target %u, update %u, active %u, untouched sources 0x%X, status 0x%X, set %u\n",
                   __FUNCTION__,
                   pPath->VidPnTargetId,
                   pPath->Input.VidPnPathUpdates,
                   pPath->Input.Active,
                   Untouched,
-                  Status));
+                  Status,
+                  IsSet));
         // Windows takes a path as failed without a state of its link, and without a number for it, never 0. A scanout
         // has no link to train.
         pPath->OutputFlags = 0;
         RtlZeroMemory(&pPath->TargetState, sizeof(pPath->TargetState));
         pPath->TargetState.ConnectionChangeId = pAdapter->GetScreen()->GetNextChange();
         pPath->TargetState.TargetId = pPath->VidPnTargetId;
-        pPath->TargetState.ConnectionStatus = NT_SUCCESS(Status) ? LinkConfigurationSucceeded : LinkConfigurationFailed;
+        pPath->TargetState.ConnectionStatus = IsSet ? LinkConfigurationSucceeded : LinkConfigurationFailed;
         pPath->DiagnosticInfo = 0;
         // A new frame buffer is black until the next image.
         BOOLEAN IsChanged = pPath->Input.VidPnPathUpdates != DXGK_PATH_UPDATE_UNMODIFIED;
@@ -1394,7 +1428,8 @@ static NTSTATUS APIENTRY VioGpu3DSetTimingsFromVidPn(_In_ CONST HANDLE hAdapter,
         pPath->GlitchEffect = IsChanged ? DXGK_GLITCH_EFFECT_BLACK_CONTENT : DXGK_GLITCH_EFFECT_SEAMLESS;
         pPath->GlitchDuration = IsChanged ? DXGK_GLITCH_DURATION_MULTI_FRAME : DXGK_GLITCH_DURATION_NONE;
     }
-    return Status;
+    // Without a path, nothing else tells it.
+    return pSetTimings->PathCount != 0 || Failed == 0 ? STATUS_SUCCESS : Status;
 }
 
 // A hidden source is blacked out on the host. Windows does not draw again what is in the primary when it shows it.
