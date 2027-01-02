@@ -63,6 +63,10 @@ void VioGpuHwQueues::Init(_In_ VioGpuAdapter *pAdapter)
     m_IsAwaited = FALSE;
     m_IsReset = FALSE;
     m_IsHeld = FALSE;
+    m_LastEnd = 0;
+    m_IsTimeoutTold = FALSE;
+    m_Delay = 0;
+    m_CheckPeriod.QuadPart = 0;
     m_pLog = NULL;
     m_LogCount = 0;
     m_LogNext.QuadPart = 0;
@@ -92,6 +96,31 @@ BOOLEAN VioGpuHwQueues::IsAllowed(_In_ VioGpuAdapter *pAdapter)
     return NT_SUCCESS(Status) && Query.Enabled;
 }
 
+// The delay after which Windows takes a GPU as stuck, in seconds, where the user may have changed it ("TDR Registry
+// Keys"). Nothing else gives it to a driver.
+#define VIOGPU_TDR_DELAY_DEFAULT 2
+LONGLONG VioGpuHwQueues::ReadDelay(void)
+{
+    PAGED_CODE();
+
+    ULONG Delay = VIOGPU_TDR_DELAY_DEFAULT;
+    ULONG Default = VIOGPU_TDR_DELAY_DEFAULT;
+    RTL_QUERY_REGISTRY_TABLE Query[2] = {};
+    Query[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    Query[0].Name = (PWSTR)L"TdrDelay";
+    Query[0].EntryContext = &Delay;
+    Query[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    Query[0].DefaultData = &Default;
+    Query[0].DefaultLength = sizeof(Default);
+    NTSTATUS Status = RtlQueryRegistryValues(RTL_REGISTRY_CONTROL, L"GraphicsDrivers", Query, NULL, NULL);
+    if (!NT_SUCCESS(Status) || Delay == 0)
+    {
+        Delay = VIOGPU_TDR_DELAY_DEFAULT;
+    }
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %lu s, status 0x%X\n", __FUNCTION__, Delay, Status));
+    return Delay;
+}
+
 NTSTATUS VioGpuHwQueues::Start(void)
 {
     PAGED_CODE();
@@ -101,6 +130,12 @@ NTSTATUS VioGpuHwQueues::Start(void)
     {
         return STATUS_SUCCESS;
     }
+    // Eight looks in a delay, whatever it is.
+    LARGE_INTEGER Frequency;
+    KeQueryPerformanceCounter(&Frequency);
+    LONGLONG Seconds = ReadDelay();
+    m_Delay = Seconds * Frequency.QuadPart;
+    m_CheckPeriod.QuadPart = -Seconds * 10000000LL / 8;
     OBJECT_ATTRIBUTES Attributes;
     InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     m_Stopping = FALSE;
@@ -172,7 +207,13 @@ void VioGpuHwQueues::Run(void)
         KeReleaseGuardedMutex(&m_Giving);
         if (pJob == NULL)
         {
-            KeWaitForSingleObject(&m_Work, Executive, KernelMode, FALSE, NULL);
+            // At each turn: the programs may go on submitting while the engine is stuck.
+            CheckProgress();
+            KeWaitForSingleObject(&m_Work,
+                                  Executive,
+                                  KernelMode,
+                                  FALSE,
+                                  m_StartedCount != 0 ? &m_CheckPeriod : NULL);
         }
     }
 }
@@ -447,6 +488,8 @@ void VioGpuHwQueues::End(_In_ JOB *pJob)
     m_StartedCount--;
     pContext->Started--;
     pContext->LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
+    m_LastEnd = pContext->LastEnd;
+    m_IsTimeoutTold = FALSE;
 
     BOOLEAN IsNews = FALSE;
     while (!IsListEmpty(&pQueue->Jobs))
@@ -603,6 +646,9 @@ void VioGpuHwQueues::Restart(void)
     KeAcquireSpinLock(&m_Lock, &OldIrql);
     m_IsReset = FALSE;
     m_IsHeld = FALSE;
+    // The jobs that are left have a whole delay again.
+    m_LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
+    m_IsTimeoutTold = FALSE;
     if (!IsListEmpty(&m_Queues))
     {
         TellFences();
@@ -615,36 +661,93 @@ void VioGpuHwQueues::Restart(void)
     KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
 }
 
-// The host does not tell which context holds its GPU. It is one of those that have waited the longest, and the one that
-// has not gone on for the longest time among them: those that the GPU works for in turn, as the desktop, have just
-// ended something. Were it another, Windows would reset the engine again.
-#define VIOGPU_STUCK_TOGETHER_MS 100
-VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
+// Nothing has ended for the whole delay, and two programs at least have waited for all of it. A single one may take its
+// time: it keeps nobody from going on.
+BOOLEAN VioGpuHwQueues::IsStuck(void) const
 {
-    LARGE_INTEGER Frequency;
-    KeQueryPerformanceCounter(&Frequency);
-    LONGLONG First = MAXLONGLONG;
+    LONGLONG Since = KeQueryPerformanceCounter(NULL).QuadPart - m_Delay;
+    if (m_LastEnd > Since)
+    {
+        return FALSE;
+    }
+    CONST VIOGPU3D_DEVICE *pFirst = NULL;
     for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
     {
         CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
-        if (pJob->IsStarted && !pJob->pQueue->IsDead)
+        if (!pJob->IsStarted || pJob->pQueue->IsDead || pJob->BeginTime.QuadPart > Since)
         {
-            First = min(First, pJob->BeginTime.QuadPart);
+            continue;
         }
+        CONST VIOGPU3D_DEVICE *pDevice = pJob->pQueue->pContext->pDevice;
+        if (pFirst != NULL && pFirst != pDevice)
+        {
+            return TRUE;
+        }
+        pFirst = pDevice;
     }
+    return FALSE;
+}
+
+void VioGpuHwQueues::CheckProgress(void)
+{
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&m_Lock, &OldIrql);
+    BOOLEAN IsNews = !m_IsTimeoutTold && !m_IsHeld && !m_IsReset && IsStuck();
+    if (IsNews)
+    {
+        m_IsTimeoutTold = TRUE;
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA Data = {};
+        Data.InterruptType = DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT;
+        Data.GpuEngineTimeout.NodeOrdinal = VIOGPU_HW_QUEUE_NODE;
+        Notify(&Data);
+    }
+    KeReleaseSpinLock(&m_Lock, OldIrql);
+    if (IsNews)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s the engine is stuck\n", __FUNCTION__));
+    }
+}
+
+// The host does not tell which context holds its GPU. What is known is the order of things. The last job that ended
+// tells when the GPU still worked for everybody: the one that holds it since then is one of those that had a job there
+// at that time, or the first one to come after. Those that came later only wait. Among them it is the one that has gone
+// the longest without an end: the GPU worked for the others until then. This may be wrong, as when two programs went on
+// together until then. The engine is still stuck in that case, and the next one is found after another delay.
+VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
+{
     VIOGPU_HW_CONTEXT *pFound = NULL;
+    VIOGPU_HW_CONTEXT *pNext = NULL;
+    LONGLONG NextBegin = 0;
     for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
     {
         CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
         VIOGPU_HW_CONTEXT *pContext = pJob->pQueue->pContext;
-        if (pJob->IsStarted && !pJob->pQueue->IsDead &&
-            pJob->BeginTime.QuadPart - First <= Frequency.QuadPart * VIOGPU_STUCK_TOGETHER_MS / 1000 &&
-            (pFound == NULL || pContext->LastEnd < pFound->LastEnd))
+        if (!pJob->IsStarted || pJob->pQueue->IsDead)
         {
-            pFound = pContext;
+            continue;
+        }
+        if (pJob->BeginTime.QuadPart <= m_LastEnd)
+        {
+            pFound = pFound == NULL || pContext->LastEnd < pFound->LastEnd ? pContext : pFound;
+        }
+        else if (pNext == NULL || pJob->BeginTime.QuadPart < NextBegin)
+        {
+            // It is no other one when this context had a job there before.
+            BOOLEAN IsNew = TRUE;
+            for (LIST_ENTRY *pOther = m_Jobs.Flink; pOther != pEntry && IsNew; pOther = pOther->Flink)
+            {
+                CONST JOB *pBefore = CONTAINING_RECORD(pOther, JOB, InAll);
+                IsNew = !pBefore->IsStarted || pBefore->pQueue->pContext != pContext ||
+                        pBefore->BeginTime.QuadPart > m_LastEnd;
+            }
+            if (IsNew)
+            {
+                pNext = pContext;
+                NextBegin = pJob->BeginTime.QuadPart;
+            }
         }
     }
-    return pFound;
+    return pFound == NULL || (pNext != NULL && pNext->LastEnd < pFound->LastEnd) ? pNext : pFound;
 }
 
 // The contexts of Windows that one program has on this engine, at most.

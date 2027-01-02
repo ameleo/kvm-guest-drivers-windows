@@ -82,9 +82,14 @@ struct VIOGPU_HW_QUEUE
 // - the interrupts on a context or a queue name it by the handle that Windows gave, which it takes for an address;
 // - the device of a submission that is refused is lost;
 // - it reads how long the engine worked in the log only (DxgkDdiSetSchedulingLogBuffer);
-// - it resets the engine when none of its queues goes on for two seconds, and not when one alone is stuck;
+// - it resets the engine by itself about seven seconds after none of its queues goes on any more, and at once when the
+//   driver tells that the engine has timed out (DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT);
 // - once the reset has succeeded, it stops the computer (bugcheck 0x119) for a suspended context that the driver has
 //   not told about, and for any interrupt on the engine until it has called DxgkDdiResumeHwEngine.
+//
+// The thread tells that, after the delay that Windows has for all its timeouts (TdrDelay): a job is stuck when it keeps
+// those of the other programs from ending for that long. How long it takes itself does not count, as the GPU may work
+// for the others meanwhile.
 //
 // A component of its adapter, with a thread, which gives the jobs to the host: Windows submits above PASSIVE_LEVEL.
 class VioGpuHwQueues : public VioGpuComponent
@@ -186,6 +191,10 @@ class VioGpuHwQueues : public VioGpuComponent
     void DropAll(void);
     void DropQueue(_Inout_ VIOGPU_HW_QUEUE *pQueue);
     VIOGPU_HW_CONTEXT *FindCulprit(void);
+    // Whether programs have waited for each other for the whole delay.
+    BOOLEAN IsStuck(void) const;
+    void CheckProgress(void);
+    static LONGLONG ReadDelay(void);
     void Changed(void);
     void TellSuspended(_Inout_ VIOGPU_HW_CONTEXT *pContext, BOOLEAN Anyway = FALSE);
     void TellFences(void);
@@ -201,6 +210,9 @@ class VioGpuHwQueues : public VioGpuComponent
     volatile BOOLEAN m_Stopping;
     // There may be something to start, or the thread is to end.
     KEVENT m_Work;
+    // The delay of Windows, in the units of the performance counter, and of the waits of the kernel.
+    LONGLONG m_Delay;
+    LARGE_INTEGER m_CheckPeriod;
     // Nothing is started, nor ready to. Changed under m_Lock.
     KEVENT m_Idle;
     // Held while a job is taken and given to the host: who takes it after having removed some knows that none is left.
@@ -221,6 +233,9 @@ class VioGpuHwQueues : public VioGpuComponent
     BOOLEAN m_IsReset;
     // From ResetEngine to ResumeEngine: nothing starts, and Windows is told nothing.
     BOOLEAN m_IsHeld;
+    // When a job last ended, and whether Windows was told since then that the engine has timed out.
+    LONGLONG m_LastEnd;
+    BOOLEAN m_IsTimeoutTold;
     // The log, how many entries it has, and the next one, as in its header.
     DXGK_SCHEDULING_LOG_BUFFER *m_pLog;
     UINT m_LogCount;
