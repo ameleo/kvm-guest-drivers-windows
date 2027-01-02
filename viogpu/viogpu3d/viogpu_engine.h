@@ -147,6 +147,15 @@ class VioGpuEngine : public VioGpuComponent
     {
         return (UINT)m_LastCompletedFence;
     }
+    // The jobs that were queued since the start, and those that are over.
+    LONG64 GetQueuedCount(void) const
+    {
+        return m_Queued;
+    }
+    LONG64 GetOverCount(void) const
+    {
+        return m_Over;
+    }
     // FALSE when there is still work at Deadline, interrupt time in 100 ns units. At PASSIVE_LEVEL.
     BOOLEAN WaitIdle(ULONGLONG Deadline);
     // Drops what is queued and what the host runs, and returns once the thread touches no surface. Windows still counts

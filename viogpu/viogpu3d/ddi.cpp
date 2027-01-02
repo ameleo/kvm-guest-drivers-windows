@@ -84,6 +84,7 @@ static DXGKDDI_RESETFROMTIMEOUT VioGpu3DResetFromTimeout;
 static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 static DXGKDDI_GET_CHILD_CONTAINER_ID VioGpu3DGetChildContainerId;
+static DXGKDDI_COLLECTDIAGNOSTICINFO VioGpu3DCollectDiagnosticInfo;
 
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
@@ -110,7 +111,10 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     // - from 2.3, DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3, which gets every flip (bugcheck 0xD1 without it);
     // - from 2.4, DxgkDdiUpdateMonitorLinkInfo, without which the adapter does not start;
     // - from 2.4, flips without VSync, which Windows takes as supported.
-    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_4;
+    // And from the documentation:
+    // - from 2.7, DxgkDdiCollectDiagnosticInfo when the screen stays black.
+    // 2.9 is the first where Windows lets a driver ask for hardware queues.
+    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_9;
 
     // The functions of viogpudo. Not its DxgkDdiPresentDisplayOnly, which only a display-only driver has.
     InitialData.DxgkDdiAddDevice = VioGpuDodAddDevice;
@@ -180,6 +184,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiRestartFromTimeout = VioGpu3DRestartFromTimeout;
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
     InitialData.DxgkDdiGetChildContainerId = VioGpu3DGetChildContainerId;
+    InitialData.DxgkDdiCollectDiagnosticInfo = VioGpu3DCollectDiagnosticInfo;
 
     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
     if (!NT_SUCCESS(Status))
@@ -441,7 +446,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
     {
         DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
         // As DriverEntry declares.
-        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2_4;
+        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2_9;
         // Each process has its virtual addresses.
         pDriverCaps->MemoryManagementCaps.VirtualAddressingSupported = 1;
         pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
@@ -1312,6 +1317,107 @@ static NTSTATUS APIENTRY VioGpu3DGetChildContainerId(_In_ PVOID,
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s target %u\n", __FUNCTION__, ChildUid));
     return ChildUid < MAX_CHILDREN ? STATUS_MONITOR_NO_DESCRIPTOR : STATUS_INVALID_PARAMETER;
+}
+
+// What the driver adds to the report that Windows makes when the screen stays black. The places are addresses of the
+// GPU. Nothing in it comes from the programs.
+#define VIOGPU_BLACK_SCREEN_VERSION 1
+struct VIOGPU_BLACK_SCREEN
+{
+    UINT Version;
+    UINT Size;
+    UINT IsOpen;
+    UINT SourceCount;
+    struct
+    {
+        LONG64 Queued;
+        LONG64 Over;
+        LONG64 LastCompletedFence;
+    } Engines[VIOGPU_NODES];
+    struct
+    {
+        LONG64 Address;
+        LONG64 Shown;
+        LONG64 PresentId;
+    } Sources[MAX_VIEWS];
+};
+
+// Windows makes a report when the adapter cannot be added or started, and when the screen stays black. It sorts the
+// reports by a name without blanks, the same for the same cause in every version of the driver.
+//
+// Called while anything else may run, and maybe stuck: it takes no lock and waits for nothing.
+static NTSTATUS APIENTRY VioGpu3DCollectDiagnosticInfo(_In_ CONST PDEVICE_OBJECT,
+                                                       _Inout_ DXGKARG_COLLECTDIAGNOSTICINFO *pCollect)
+{
+    PAGED_CODE();
+
+    CONST char *pName = "viogpu3d_unknown";
+    pCollect->BufferSizeOut = 0;
+    pCollect->DescriptionString[0] = 0;
+    if (pCollect->Type == DXGK_DI_ADDDEVICE || pCollect->Type == DXGK_DI_STARTDEVICE)
+    {
+        // The adapter may be gone already, or never have been there.
+        pName = pCollect->Type == DXGK_DI_ADDDEVICE ? "viogpu3d_add_device" : "viogpu3d_start_device";
+    }
+    else if (pCollect->Type == DXGK_DI_BLACKSCREEN)
+    {
+        VioGpuAdapter *pAdapter =
+            pCollect->hAdapter != NULL ? reinterpret_cast<VioGpuDod *>(pCollect->hAdapter)->GetAdapter() : NULL;
+        if (pAdapter == NULL)
+        {
+            pName = "viogpu3d_not_started";
+        }
+        else
+        {
+            VIOGPU_BLACK_SCREEN Report = {};
+            Report.Version = VIOGPU_BLACK_SCREEN_VERSION;
+            Report.Size = sizeof(Report);
+            Report.SourceCount = min(pAdapter->GetController()->GetSourceCount(), (UINT)MAX_VIEWS);
+            BOOLEAN IsBusy = FALSE;
+            for (UINT i = 0; i < VIOGPU_NODES; i++)
+            {
+                CONST VioGpuEngine *pEngine = pAdapter->GetEngine(i);
+                // In this order, or a job that ends in between would be over before it was queued.
+                Report.Engines[i].Over = pEngine->GetOverCount();
+                Report.Engines[i].Queued = pEngine->GetQueuedCount();
+                Report.Engines[i].LastCompletedFence = pEngine->GetLastCompletedFence();
+                IsBusy = IsBusy || Report.Engines[i].Queued != Report.Engines[i].Over;
+            }
+            BOOLEAN IsNamed = FALSE;
+            BOOLEAN IsLate = FALSE;
+            for (UINT i = 0; i < Report.SourceCount; i++)
+            {
+                Report.IsOpen = pAdapter->GetScreen()->GetState(i,
+                                                                &Report.Sources[i].Address,
+                                                                &Report.Sources[i].Shown,
+                                                                &Report.Sources[i].PresentId);
+                IsNamed = IsNamed || Report.Sources[i].Address != 0;
+                IsLate = IsLate || Report.Sources[i].Address != Report.Sources[i].Shown;
+            }
+            pName = !Report.IsOpen ? "viogpu3d_device_closed"
+                    : !IsNamed     ? "viogpu3d_no_primary"
+                    : IsLate       ? "viogpu3d_primary_not_shown"
+                    : IsBusy       ? "viogpu3d_engine_at_work"
+                                   : "viogpu3d_primary_shown";
+            RtlStringCbPrintfA(pCollect->DescriptionString,
+                               sizeof(pCollect->DescriptionString),
+                               "sources_%u,_programs_%I64d/%I64d,_paging_%I64d/%I64d",
+                               Report.SourceCount,
+                               Report.Engines[VIOGPU_NODE_3D].Over,
+                               Report.Engines[VIOGPU_NODE_3D].Queued,
+                               Report.Engines[VIOGPU_NODE_PAGING].Over,
+                               Report.Engines[VIOGPU_NODE_PAGING].Queued);
+            if (pCollect->pBuffer != NULL && pCollect->BufferSizeIn >= sizeof(Report))
+            {
+                RtlCopyMemory(pCollect->pBuffer, &Report, sizeof(Report));
+                pCollect->BufferSizeOut = sizeof(Report);
+            }
+        }
+    }
+    RtlStringCbCopyA(pCollect->BucketingString, sizeof(pCollect->BucketingString), pName);
+    DbgPrint(TRACE_LEVEL_ERROR,
+             ("3D: %s type %d: %s %s\n", __FUNCTION__, pCollect->Type, pName, pCollect->DescriptionString));
+    return STATUS_SUCCESS;
 }
 #pragma code_seg(pop)
 

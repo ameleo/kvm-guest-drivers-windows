@@ -67,6 +67,16 @@ class VioGpuScreen : public VioGpuComponent
     // The pixels of the surface at this address changed in Rect. At DISPATCH_LEVEL or below.
     void Changed(PHYSICAL_ADDRESS Address, _In_ CONST RECT *pRect);
 
+    // For a report when the screen stays black: what a source is to show and what it shows, 0 for nothing, and its last
+    // flip. Read without the mutex, whose owner may be the one that is stuck. FALSE when the device is closed.
+    BOOLEAN GetState(UINT SourceId, _Out_ LONG64 *pAddress, _Out_ LONG64 *pShown, _Out_ LONG64 *pPresentId) const
+    {
+        *pAddress = m_Address[SourceId];
+        *pShown = m_Shown[SourceId];
+        *pPresentId = m_PresentId[SourceId];
+        return m_IsOpen;
+    }
+
   private:
     static KSTART_ROUTINE ThreadRoutine;
     static KDEFERRED_ROUTINE Wake;
