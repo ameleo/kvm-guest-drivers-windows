@@ -387,7 +387,10 @@ static NTSTATUS CreateMemory(ULONGLONG SharedSize, _Inout_ DXGK_ALLOCATIONINFO *
         pInfo->PreferredSegment.SegmentId0 = 2;
         pInfo->SupportedReadSegmentSet = 2;
         pInfo->SupportedWriteSegmentSet = 2;
-        pInfo->FlagsWddm2.CpuVisible = TRUE;
+        // For a program to lock it. None locks an image for the screen: being in a segment that the processor sees is
+        // enough for Windows. And with direct flips Windows makes these images shareable, which it refuses together
+        // with this flag outside of an aperture segment.
+        pInfo->FlagsWddm2.CpuVisible = !Memory.Picture.IsPrimary;
         pInfo->FlagsWddm2.AccessedPhysically = TRUE;
         pInfo->FlagsWddm2.ExplicitResidencyNotification = TRUE;
     }
