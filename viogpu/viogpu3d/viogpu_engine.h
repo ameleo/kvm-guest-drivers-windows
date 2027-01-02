@@ -103,6 +103,8 @@ struct VIOGPU_MEMORY_COMMAND
 // itself, and the presents. A program writes the private data of its own submissions (DXGKARG_SUBMITCOMMANDVIRTUAL).
 #define VIOGPU_DMA_RECORD_MAGIC 0x414D4456 // 'VDMA'
 #define VIOGPU_DMA_RECORDS      16
+#define VIOGPU_RECORD_USERS     8
+#define VIOGPU_ALL_USERS        MAXUINT
 struct VIOGPU_DMA_RECORD
 {
     UINT Magic;
@@ -110,6 +112,10 @@ struct VIOGPU_DMA_RECORD
     VOID *pCommands;
     // Runs while the host still runs what came before: what is given a place, and filled, is in use by nobody yet.
     BOOLEAN NeedsNoWait;
+    // Otherwise, of the hardware queues, it waits for these contexts of the host only, the ones that have the memory: a
+    // program that holds the GPU does not keep the memory of the others from moving. VIOGPU_ALL_USERS for too many.
+    UINT UserCount;
+    UINT Users[VIOGPU_RECORD_USERS];
 };
 
 // An engine of the adapter: a thread that starts the DMA buffers Windows submits in order, and tells Windows when each

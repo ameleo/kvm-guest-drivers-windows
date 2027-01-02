@@ -973,6 +973,11 @@ static VIOGPU_MEMORY_COMMAND *AddMemoryCommand(_In_ VioGpuAdapter *pAdapter,
     pRecord->Size = pCommand->Header.Size;
     pRecord->pCommands = pCommand;
     pRecord->NeedsNoWait = NeedsNoWait;
+    pRecord->UserCount = 0;
+    if (!NeedsNoWait && !pAllocation->IsSurface())
+    {
+        pRecord->UserCount = pAdapter->GetHost3D()->GetUsers(pAllocation->GetMemory(), pRecord->Users);
+    }
     pArgs->pDmaBuffer = (UCHAR *)pCommand + CommandSize;
     pArgs->pDmaBufferPrivateData = pRecord + 1;
     pArgs->DmaBufferPrivateDataSize -= sizeof(*pRecord);
@@ -1376,6 +1381,7 @@ static NTSTATUS APIENTRY VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXG
     pRecord->Size = pCopy->Header.Size;
     pRecord->pCommands = pCopy;
     pRecord->NeedsNoWait = FALSE;
+    pRecord->UserCount = 0;
 
     // Nothing in the buffer is an address to patch, but both surfaces have to be listed: Windows maps them for it. With
     // virtual addresses there is no list.

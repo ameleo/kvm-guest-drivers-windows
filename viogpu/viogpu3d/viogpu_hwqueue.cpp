@@ -386,6 +386,7 @@ NTSTATUS VioGpuHwQueues::Submit(_In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubm
             {
                 pJob->CommandSize = pCommand->Size;
                 pJob->Ring = (pCommand->Flags & VIOGPU_EXECBUF_RING_IDX) ? (INT)pCommand->RingIdx : -1;
+                pJob->IsForGpu = pJob->Ring > 0;
                 RtlCopyMemory(pJob->pCommands, pCommand + 1, pCommand->Size);
                 IsRefused = FALSE;
             }
@@ -489,9 +490,12 @@ void VioGpuHwQueues::End(_In_ JOB *pJob)
     Log(pContext);
     m_StartedCount--;
     pContext->Started--;
-    pContext->LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
-    m_LastEnd = pContext->LastEnd;
-    m_IsTimeoutTold = FALSE;
+    if (pJob->IsForGpu)
+    {
+        pContext->LastEnd = KeQueryPerformanceCounter(NULL).QuadPart;
+        m_LastEnd = pContext->LastEnd;
+        m_IsTimeoutTold = FALSE;
+    }
 
     BOOLEAN IsNews = FALSE;
     while (!IsListEmpty(&pQueue->Jobs))
@@ -599,7 +603,31 @@ void VioGpuHwQueues::Changed(void)
     }
 }
 
-BOOLEAN VioGpuHwQueues::IsOver(LONG64 Number)
+// Whether one of the records is to wait for this context.
+static BOOLEAN WaitsFor(_In_reads_(Count) CONST VIOGPU_DMA_RECORD *pRecords, UINT Count, UINT ContextId)
+{
+    for (UINT i = 0; i < Count; i++)
+    {
+        if (pRecords[i].NeedsNoWait)
+        {
+            continue;
+        }
+        if (pRecords[i].UserCount == VIOGPU_ALL_USERS)
+        {
+            return TRUE;
+        }
+        for (UINT j = 0; j < pRecords[i].UserCount && j < VIOGPU_RECORD_USERS; j++)
+        {
+            if (pRecords[i].Users[j] == ContextId)
+            {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+BOOLEAN VioGpuHwQueues::IsOver(LONG64 Number, _In_reads_(Count) CONST VIOGPU_DMA_RECORD *pRecords, UINT Count)
 {
     KIRQL OldIrql;
     KeAcquireSpinLock(&m_Lock, &OldIrql);
@@ -611,7 +639,8 @@ BOOLEAN VioGpuHwQueues::IsOver(LONG64 Number)
         {
             break;
         }
-        IsIt = !pJob->IsStarted && pJob->pQueue->pContext->IsSuspended;
+        IsIt = (!pJob->IsStarted && pJob->pQueue->pContext->IsSuspended) || pJob->pQueue->IsDead ||
+               !WaitsFor(pRecords, Count, pJob->ContextId);
     }
     m_IsAwaited = m_IsAwaited || !IsIt;
     KeReleaseSpinLock(&m_Lock, OldIrql);
@@ -676,7 +705,7 @@ BOOLEAN VioGpuHwQueues::IsStuck(void) const
     for (LIST_ENTRY *pEntry = m_Jobs.Flink; pEntry != &m_Jobs; pEntry = pEntry->Flink)
     {
         CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
-        if (!pJob->IsStarted || pJob->pQueue->IsDead || pJob->BeginTime.QuadPart > Since)
+        if (!pJob->IsStarted || !pJob->IsForGpu || pJob->pQueue->IsDead || pJob->BeginTime.QuadPart > Since)
         {
             continue;
         }
@@ -724,7 +753,7 @@ VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
     {
         CONST JOB *pJob = CONTAINING_RECORD(pEntry, JOB, InAll);
         VIOGPU_HW_CONTEXT *pContext = pJob->pQueue->pContext;
-        if (!pJob->IsStarted || pJob->pQueue->IsDead)
+        if (!pJob->IsStarted || !pJob->IsForGpu || pJob->pQueue->IsDead)
         {
             continue;
         }
@@ -739,7 +768,7 @@ VIOGPU_HW_CONTEXT *VioGpuHwQueues::FindCulprit(void)
             for (LIST_ENTRY *pOther = m_Jobs.Flink; pOther != pEntry && IsNew; pOther = pOther->Flink)
             {
                 CONST JOB *pBefore = CONTAINING_RECORD(pOther, JOB, InAll);
-                IsNew = !pBefore->IsStarted || pBefore->pQueue->pContext != pContext ||
+                IsNew = !pBefore->IsStarted || !pBefore->IsForGpu || pBefore->pQueue->pContext != pContext ||
                         pBefore->BeginTime.QuadPart > m_LastEnd;
             }
             if (IsNew)

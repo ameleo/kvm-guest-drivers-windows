@@ -180,6 +180,8 @@ class VioGpuHost3D : public VioGpuComponent
                           _In_reads_bytes_(CommandSize) CONST UCHAR *pCommands,
                           UINT CommandSize);
     void DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory);
+    // The contexts that have it, and how many, VIOGPU_ALL_USERS for more than VIOGPU_RECORD_USERS.
+    UINT GetUsers(_Inout_ VIOGPU_MEMORY *pMemory, _Out_writes_(VIOGPU_RECORD_USERS) UINT *pUsers);
     // Lets the context of a device use it, or no longer. FALSE when there was nothing to tell the host.
     BOOLEAN AttachMemory(_Inout_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_MEMORY *pMemory, BOOLEAN Attach);
 

@@ -40,6 +40,7 @@ class VioGpuAdapter;
 class VioGpuHwQueues;
 struct VIOGPU3D_CONTEXT;
 struct VIOGPU3D_DEVICE;
+struct VIOGPU_DMA_RECORD;
 
 // What the driver has for a context with hardware queues. Like a queue, it lasts as long as the host works for it,
 // which may be longer than Windows keeps it. What changes, but for References, is under VioGpuHwQueues::m_Lock.
@@ -51,7 +52,7 @@ struct VIOGPU_HW_CONTEXT
     VIOGPU3D_CONTEXT *pContext;
     CONST VIOGPU3D_DEVICE *pDevice;
     volatile LONG References;
-    // The jobs that were started and have not ended, and when the last one ended, 0 for never.
+    // The jobs that were started and have not ended, and when the last one for the GPU ended, 0 for never.
     UINT Started;
     LONGLONG LastEnd;
     // No other job starts. Windows waits for those that were started, when it was told that there are some.
@@ -129,10 +130,11 @@ class VioGpuHwQueues : public VioGpuComponent
     // Where Windows reads how long the engine worked, NULL for nowhere.
     void SetLog(_In_opt_ DXGK_SCHEDULING_LOG_BUFFER *pLog, UINT Count);
 
-    // For the engine that moves the memory: all that was submitted up to this number, GetQueuedCount at some time, has
-    // ended, or is not to start before Windows resumes its context, which it does not while it takes memory away. The
-    // engine is woken when that may have changed. At DISPATCH_LEVEL or below.
-    BOOLEAN IsOver(LONG64 Number);
+    // For the engine that moves the memory: all that was submitted up to this number, GetQueuedCount at some time, by
+    // the users of the memory that these records name, has ended, or is not to start before Windows resumes its
+    // context, which it does not while it takes memory away. Nobody misses what a program that has ended still writes.
+    // The engine is woken when that may have changed. At DISPATCH_LEVEL or below.
+    BOOLEAN IsOver(LONG64 Number, _In_reads_(Count) CONST VIOGPU_DMA_RECORD *pRecords, UINT Count);
     LONG64 GetQueuedCount(void) const
     {
         return m_Queued;
@@ -172,6 +174,9 @@ class VioGpuHwQueues : public VioGpuComponent
         UINT ContextId;
         LONG Epoch;
         INT Ring;
+        // The GPU works for it: it has commands, on a ring that is for the GPU (VIOGPU_EXECBUF_RING_IDX). The others
+        // end whatever the GPU does.
+        BOOLEAN IsForGpu;
         BOOLEAN IsStarted;
         BOOLEAN HasEnded;
         // Reset or Stop came: the lists and the queue have forgotten it.
@@ -245,7 +250,7 @@ class VioGpuHwQueues : public VioGpuComponent
     BOOLEAN m_IsReset;
     // From ResetEngine to ResumeEngine: nothing starts, and Windows is told nothing.
     BOOLEAN m_IsHeld;
-    // When a job last ended, and whether Windows was told since then that the engine has timed out.
+    // When a job for the GPU last ended, and whether Windows was told since then that the engine has timed out.
     LONGLONG m_LastEnd;
     BOOLEAN m_IsTimeoutTold;
     // The log, how many entries it has, and the next one, as in its header.

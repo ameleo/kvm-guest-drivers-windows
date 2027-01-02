@@ -314,7 +314,9 @@ C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
 #define VIOGPU_DMA_PRIV_MAGIC        0x56503244 // 'VP2D'
 #define VIOGPU_DMA_PRIV_SIZE_VIRTUAL 0x10000    // the most private data, all included
 #define VIOGPU_CMD_SUBMIT            0x1
-// The commands are for the ring RingIdx of the context, and end when that ring has done them.
+// The commands are for the ring RingIdx of the context, and end when that ring has done them. Ring 0 is for what the
+// host does without its GPU, as in the protocols that have rings. It says nothing of whether the GPU goes on, so that
+// the driver does not count it when it looks for a program that holds the GPU. Without this flag it is the same.
 #define VIOGPU_EXECBUF_RING_IDX      0x04
 // Accepted without effect: a submission always ends when the host has finished it.
 #define VIOGPU_EXECBUF_ASYNC         0x10

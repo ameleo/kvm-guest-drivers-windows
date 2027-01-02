@@ -594,7 +594,8 @@ BOOLEAN VioGpuEngine::HasToWait(_In_ CONST JOB *pJob) const
     BOOLEAN IsOver = InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) >= pJob->Barrier;
     for (UINT i = 0; i < VIOGPU_HW_ENGINES; i++)
     {
-        IsOver = m_pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i)->IsOver(pJob->HwBarriers[i]) && IsOver;
+        VioGpuHwQueues *pQueues = m_pAdapter->GetHwQueues(VIOGPU_HW_QUEUE_NODE + i);
+        IsOver = pQueues->IsOver(pJob->HwBarriers[i], pJob->Records, pJob->RecordCount) && IsOver;
     }
     return !IsOver;
 }

@@ -175,9 +175,7 @@ BOOLEAN VioGpuHost3D::Has3D(void) const
            m_pAdapter->HasFeature(VIRTIO_GPU_F_CONTEXT_INIT);
 }
 
-// The images for the screen take a few tens of MB each, and go among the others when there is no room.
-#define VIOGPU_SCREEN_SEGMENT_MAX 0x40000000ULL
-#define VIOGPU_VIDEO_MEMORY_MIN   0x10000000ULL
+#define VIOGPU_VIDEO_MEMORY_MIN 0x10000000ULL
 
 // Windows shows their sum as the memory of the card. Without a size, each of the two kinds is as large as the shared
 // memory. The one that the processor sees is a quarter of a given size: most of what the programs have is not there.
@@ -199,7 +197,9 @@ void VioGpuHost3D::GetSegmentSizes(_Out_ VIOGPU_SEGMENT_SIZES *pSizes) const
         Visible = min(m_SharedSize, Total / 4);
         pSizes->Card = Total - Visible;
     }
-    pSizes->Screen = min(Visible / 4, VIOGPU_SCREEN_SEGMENT_MAX) & ~(ULONGLONG)(PAGE_SIZE - 1);
+    // Two screens took less than 100 MB of 4 GB. What the programs look at has to fit in the rest, and the images for
+    // the screen go there too when this is full.
+    pSizes->Screen = (Visible / 16) & ~(ULONGLONG)(PAGE_SIZE - 1);
     pSizes->Shared = Visible - pSizes->Screen;
 }
 
@@ -663,6 +663,36 @@ void VioGpuHost3D::DestroyMemory(_Inout_ VIOGPU_MEMORY *pMemory)
         pMemory->ResourceId = 0;
     }
     ExReleaseFastMutex(&pMemory->Lock);
+}
+
+UINT VioGpuHost3D::GetUsers(_Inout_ VIOGPU_MEMORY *pMemory, _Out_writes_(VIOGPU_RECORD_USERS) UINT *pUsers)
+{
+    PAGED_CODE();
+
+    UINT Count = 0;
+    RtlZeroMemory(pUsers, VIOGPU_RECORD_USERS * sizeof(*pUsers));
+    ExAcquireFastMutex(&pMemory->Lock);
+    for (LIST_ENTRY *pEntry = pMemory->Opens.Flink; pEntry != &pMemory->Opens; pEntry = pEntry->Flink)
+    {
+        // It stays as it is from its creation to the end of the device.
+        UINT ContextId = CONTAINING_RECORD(pEntry, VIOGPU_OPEN_ALLOCATION, Entry)->pDevice->ContextId;
+        BOOLEAN IsNew = ContextId != 0;
+        for (UINT i = 0; i < Count && IsNew; i++)
+        {
+            IsNew = pUsers[i] != ContextId;
+        }
+        if (IsNew && Count == VIOGPU_RECORD_USERS)
+        {
+            Count = VIOGPU_ALL_USERS;
+            break;
+        }
+        if (IsNew)
+        {
+            pUsers[Count++] = ContextId;
+        }
+    }
+    ExReleaseFastMutex(&pMemory->Lock);
+    return Count;
 }
 
 BOOLEAN VioGpuHost3D::AttachMemory(_Inout_ VIOGPU3D_DEVICE *pDevice, _In_ CONST VIOGPU_MEMORY *pMemory, BOOLEAN Attach)
