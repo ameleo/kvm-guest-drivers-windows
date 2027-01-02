@@ -107,6 +107,41 @@ static DXGKDDI_SETSCHEDULINGLOGBUFFER VioGpu3DSetSchedulingLogBuffer;
 #define SHARED_SEGMENT_ADDRESS   (APERTURE_SEGMENT_ADDRESS + APERTURE_SEGMENT_SIZE)
 
 #pragma code_seg(push)
+#pragma code_seg("PAGE")
+
+// Windows refuses a driver of a later version than its own, and gives the programs what both know: the latest version
+// that this Windows has, from 2.9 on. With an earlier one, DxgkInitialize fails.
+struct WDDM_VERSION
+{
+    ULONG Build;
+    ULONG Interface;
+    DXGK_WDDMVERSION Version;
+};
+static WDDM_VERSION GetVersion(void)
+{
+    PAGED_CODE();
+    static CONST WDDM_VERSION Versions[] = {
+        {26100, DXGKDDI_INTERFACE_VERSION_WDDM3_2, DXGKDDI_WDDMv3_2}, // Windows 11 24H2
+        {22621, DXGKDDI_INTERFACE_VERSION_WDDM3_1, DXGKDDI_WDDMv3_1}, // Windows 11 22H2
+        {22000, DXGKDDI_INTERFACE_VERSION_WDDM3_0, DXGKDDI_WDDMv3_0}, // Windows 11 21H2
+        {0, DXGKDDI_INTERFACE_VERSION_WDDM2_9, DXGKDDI_WDDMv2_9},     // Windows Server 2022
+    };
+    RTL_OSVERSIONINFOW Windows = {};
+    Windows.dwOSVersionInfoSize = sizeof(Windows);
+    UINT i = ARRAYSIZE(Versions) - 1;
+    if (NT_SUCCESS(RtlGetVersion(&Windows)))
+    {
+        for (i = 0; Windows.dwBuildNumber < Versions[i].Build;)
+        {
+            i++;
+        }
+    }
+    return Versions[i];
+}
+
+#pragma code_seg(pop)
+
+#pragma code_seg(push)
 #pragma code_seg("INIT")
 
 extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
@@ -114,7 +149,8 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     PAGED_CODE();
     VioGpuDodStartTraces(pDriverObject, pRegistryPath);
 
-    DbgPrint(TRACE_LEVEL_FATAL, ("---> viogpu3d build on %s %s\n", __DATE__, __TIME__));
+    DbgPrint(TRACE_LEVEL_FATAL,
+             ("---> viogpu3d build on %s %s, WDDM 0x%X\n", __DATE__, __TIME__, (UINT)GetVersion().Version));
 
     DRIVER_INITIALIZATION_DATA InitialData = {0};
 
@@ -126,8 +162,9 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     // - from 2.4, flips without VSync, which Windows takes as supported.
     // And from the documentation:
     // - from 2.7, DxgkDdiCollectDiagnosticInfo when the screen stays black.
-    // 2.9 is the first where Windows lets a driver ask for hardware queues.
-    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_9;
+    // 2.9 is the first where Windows lets a driver ask for hardware queues. The versions above ask for nothing more of
+    // a driver that claims none of their features.
+    InitialData.Version = GetVersion().Interface;
 
     // The functions of viogpudo. Not its DxgkDdiPresentDisplayOnly, which only a display-only driver has.
     InitialData.DxgkDdiAddDevice = VioGpuDodAddDevice;
@@ -460,7 +497,7 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                ((DXGK_WDDMDEVICECAPS *)pOutput)->WDDMVersion = DXGKDDI_WDDMv2_9;
+                ((DXGK_WDDMDEVICECAPS *)pOutput)->WDDMVersion = GetVersion().Version;
                 return STATUS_SUCCESS;
             }
         case DXGKQAITYPE_PHYSICAL_MEMORY_CAPS:
@@ -473,6 +510,8 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 ((DXGK_PHYSICAL_MEMORY_CAPS *)pOutput)->HighestVisibleAddress.QuadPart = (ULONG64)-1;
                 return STATUS_SUCCESS;
             }
+        // Nothing tells which pages of the memory the GPU writes.
+        case DXGKQAITYPE_DIRTYBITTRACKINGCAPS:
         // Zeroes say that the colors of the monitor are those of its EDID.
         case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
@@ -522,7 +561,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
     {
         DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
         // As DriverEntry declares.
-        pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2_9;
+        pDriverCaps->WDDMVersion = GetVersion().Version;
         // Each process has its virtual addresses.
         pDriverCaps->MemoryManagementCaps.VirtualAddressingSupported = 1;
         pDriverCaps->MemoryManagementCaps.GpuMmuSupported = 1;
