@@ -462,6 +462,9 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         // Without VSync too, which every driver has to support: both are shown as soon as the host can. Without this
         // one, Windows gives such a flip a DMA buffer, and the program may not write one (VioGpu3DPresent).
         pDriverCaps->FlipCaps.FlipImmediateMmIo = 1;
+        // And when the program accepts tearing, Windows does not wait for VSync between two flips. The bit claims that
+        // such a flip never tears within a line (d3dkmddi.h): the host takes whole images.
+        pDriverCaps->FlipCaps.FlipImmediateOnHSync = 1;
         pDriverCaps->MaxQueuedFlipOnVSync = 1;
         // The processor writes to a shared primary, and an aperture segment is not CPU visible: Windows refuses the
         // primary unless it is backed by a section (the remarks of DXGK_SEGMENTFLAGS).
