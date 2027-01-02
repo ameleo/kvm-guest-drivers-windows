@@ -198,6 +198,7 @@ class VioGpuHost3D : public VioGpuComponent
                              _In_ CONST VIOGPU_STOP_COMMANDS_REQ *pRequest,
                              UINT Size);
     void Stop(_Inout_ VIOGPU3D_DEVICE *pDevice);
+    NTSTATUS SetCardSize(_In_ CONST VIOGPU_CARD_SIZE_REQ *pRequest);
     NTSTATUS QueryMemory(_In_ CONST VIOGPU3D_DEVICE *pDevice, _Inout_ VIOGPU_RES_INFO_REQ *pRequest);
     VIOGPU_OPEN_ALLOCATION *AcquireOpen(_In_ CONST VIOGPU3D_DEVICE *pDevice,
                                         D3DKMT_HANDLE Handle,
@@ -224,6 +225,8 @@ class VioGpuHost3D : public VioGpuComponent
     // Changes when the device closes: the host then forgets every context, so one of another epoch is gone.
     volatile LONG m_Epoch;
     VioGpuIdr m_ContextIds;
+    // VIOGPU_SET_CARD_SIZE came.
+    volatile LONG m_HasCardSize;
     // The devices with a context (VIOGPU3D_DEVICE::Entry). Taken after the lock of a device.
     FAST_MUTEX m_ContextsLock;
     LIST_ENTRY m_Contexts;

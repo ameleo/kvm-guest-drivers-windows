@@ -79,6 +79,7 @@ void VioGpuHost3D::Init(_In_ VioGpuAdapter *pAdapter)
     m_Kept = FALSE;
     m_Epoch = 1;
     m_ContextIds.Init(1);
+    m_HasCardSize = FALSE;
     ExInitializeFastMutex(&m_ContextsLock);
     InitializeListHead(&m_Contexts);
     m_PagingSpace.Init();
@@ -348,6 +349,12 @@ NTSTATUS VioGpuHost3D::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                          Size - FIELD_OFFSET(VIOGPU_STOP_COMMANDS_REQ, Commands));
                 break;
             }
+        case VIOGPU_SET_CARD_SIZE:
+            {
+                Status = Size >= sizeof(VIOGPU_CARD_SIZE_REQ) ? SetCardSize((CONST VIOGPU_CARD_SIZE_REQ *)pData)
+                                                              : STATUS_INVALID_PARAMETER;
+                break;
+            }
         case VIOGPU_RES_QUERY:
             {
                 if (Size < sizeof(VIOGPU_RES_INFO_REQ) || pEscape->hDevice == NULL)
@@ -479,6 +486,25 @@ void VioGpuHost3D::DestroyContext(_Inout_ VIOGPU3D_DEVICE *pDevice)
         pDevice->ContextId = 0;
     }
     ExReleaseFastMutex(&pDevice->Lock);
+}
+
+// Any program may send it. The first one is the desktop, before any user has a session: the others change nothing. The
+// size is only what Windows shows and how it shares the memory out, never an address.
+#define VIOGPU_CARD_SIZE_MAX 0x10000000000ULL
+NTSTATUS VioGpuHost3D::SetCardSize(_In_ CONST VIOGPU_CARD_SIZE_REQ *pRequest)
+{
+    PAGED_CODE();
+
+    ULONGLONG Size = pRequest->Size;
+    if (Size < VIOGPU_VIDEO_MEMORY_MIN || Size > VIOGPU_CARD_SIZE_MAX)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedExchange(&m_HasCardSize, TRUE) == FALSE)
+    {
+        m_pAdapter->GetVioGpu()->KeepCardSize(Size);
+    }
+    return STATUS_SUCCESS;
 }
 
 // Size bytes at most follow the header.

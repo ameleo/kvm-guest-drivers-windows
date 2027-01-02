@@ -137,7 +137,8 @@ typedef struct _VIOGPU_ADAPTERINFO
         UINT VideoNode : 1;
         UINT VideoEncodeNode : 1;
         UINT StopCommands : 1; // VIOGPU_SET_STOP_COMMANDS
-        UINT Reserved : 16;
+        UINT CardSize : 1;     // VIOGPU_SET_CARD_SIZE
+        UINT Reserved : 15;
         UINT Contract : 8; // VIOGPU_CONTRACT_VERSION, at the end: the others may add flags after theirs
     } Flags;
     // A bit for each protocol the host has, 1 << its capset id, whether the driver knows it or not.
@@ -193,6 +194,18 @@ typedef struct _VIOGPU_STOP_COMMANDS_REQ
 #pragma pack()
 C_ASSERT(sizeof(VIOGPU_CAPSET_REQ) == 20);
 C_ASSERT(FIELD_OFFSET(VIOGPU_STOP_COMMANDS_REQ, Commands) == 4);
+
+// How much memory the card of the host has, in bytes, as its protocol tells: the driver does not know the protocol, and
+// has to tell Windows when the adapter starts, before any program runs. It keeps the size for the next start, unless
+// VideoMemorySize in the registry key of the adapter says another. Only the first one counts until then.
+#define VIOGPU_SET_CARD_SIZE 0x202
+#pragma pack(1)
+typedef struct _VIOGPU_CARD_SIZE_REQ
+{
+    ULONGLONG Size;
+} VIOGPU_CARD_SIZE_REQ;
+#pragma pack()
+C_ASSERT(sizeof(VIOGPU_CARD_SIZE_REQ) == 8);
 C_ASSERT(sizeof(VIOGPU_CTX_INIT_REQ) == 76);
 
 // The private data with which a user-mode driver of viogpu3d asks for memory of the host (D3DKMTCreateAllocation2), for

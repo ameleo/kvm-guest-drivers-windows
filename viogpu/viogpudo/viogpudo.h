@@ -353,12 +353,14 @@ class VioGpuDod
     {
         return m_WantsHwQueues;
     }
-    // How much memory the graphics card is to show, 0 when VideoMemorySize is not in the registry key of the adapter,
-    // in MB: the host does not tell, and several machines may share its card.
+    // How much memory the graphics card is to show, 0 when nobody has told. It is in MB in the registry key of the
+    // adapter: VideoMemorySize, which the user may set, as several machines may share a card, or else CardMemorySize,
+    // what a user-mode driver said since an earlier start (KeepCardSize). It stays the same until the next start.
     ULONGLONG GetVideoMemorySize(void) const
     {
         return m_VideoMemorySize;
     }
+    void KeepCardSize(ULONGLONG Size);
 #endif
     BOOLEAN IsPointerEnabled() const
     {

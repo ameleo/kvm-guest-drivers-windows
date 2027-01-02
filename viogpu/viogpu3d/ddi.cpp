@@ -393,6 +393,7 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.Flags.VideoNode = Info.Flags.HwQueues;
     Info.Flags.VideoEncodeNode = Info.Flags.HwQueues;
     Info.Flags.StopCommands = 1;
+    Info.Flags.CardSize = 1;
     Info.Flags.Contract = VIOGPU_CONTRACT_VERSION;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();

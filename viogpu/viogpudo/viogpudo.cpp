@@ -2656,6 +2656,10 @@ NTSTATUS VioGpuDod::GetRegisterInfo(void)
     m_WantsHwQueues = !NT_SUCCESS(StatusOptional) || value != 0;
     value = 0;
     StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"VideoMemorySize", &value);
+    if (!NT_SUCCESS(StatusOptional))
+    {
+        StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"CardMemorySize", &value);
+    }
     m_VideoMemorySize = NT_SUCCESS(StatusOptional) ? (ULONGLONG)value << 20 : 0;
 #endif
     value = 0;
@@ -2676,6 +2680,32 @@ NTSTATUS VioGpuDod::GetRegisterInfo(void)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
     return Status;
 }
+
+#if defined(VIOGPU3D)
+void VioGpuDod::KeepCardSize(ULONGLONG Size)
+{
+    PAGED_CODE();
+
+    HANDLE DevInstRegKeyHandle;
+    NTSTATUS Status = IoOpenDeviceRegistryKey(m_pPhysicalDevice,
+                                              PLUGPLAY_REGKEY_DRIVER,
+                                              KEY_READ | KEY_SET_VALUE,
+                                              &DevInstRegKeyHandle);
+    if (!NT_SUCCESS(Status))
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s no registry key, status 0x%X\n", __FUNCTION__, Status));
+        return;
+    }
+    DWORD Kept = 0;
+    DWORD Megabytes = (DWORD)(Size >> 20);
+    if (!NT_SUCCESS(ReadRegistryDWORD(DevInstRegKeyHandle, L"CardMemorySize", &Kept)) || Kept != Megabytes)
+    {
+        Status = WriteRegistryDWORD(DevInstRegKeyHandle, L"CardMemorySize", &Megabytes);
+    }
+    ZwClose(DevInstRegKeyHandle);
+    DbgPrint(TRACE_LEVEL_WARNING, ("%s %lu MB, %lu before, status 0x%X\n", __FUNCTION__, Megabytes, Kept, Status));
+}
+#endif
 
 VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
 {
