@@ -42,6 +42,7 @@
 #include "viogpu_hostdisplays.h"
 #if defined(VIOGPU3D)
 #include "viogpu_engine.h"
+#include "viogpu_hwqueue.h"
 #include "viogpu_host3d.h"
 #include "viogpu_screen.h"
 #endif
@@ -77,7 +78,7 @@ class VioGpuDod;
 UINT ColorFormat(UINT format);
 
 // The most components an adapter has.
-#define VIOGPU_MAX_COMPONENTS 9
+#define VIOGPU_MAX_COMPONENTS 10
 
 class VioGpuAdapter : IVioGpuPCI
 {
@@ -110,6 +111,10 @@ class VioGpuAdapter : IVioGpuPCI
     VioGpuEngine *GetEngine(UINT Node)
     {
         return Node == VIOGPU_NODE_PAGING ? &m_PagingEngine : &m_Engine;
+    }
+    VioGpuHwQueues *GetHwQueues(void)
+    {
+        return &m_HwQueues;
     }
     VioGpuHost3D *GetHost3D(void)
     {
@@ -276,6 +281,7 @@ class VioGpuAdapter : IVioGpuPCI
 #if defined(VIOGPU3D)
     VioGpuEngine m_Engine;
     VioGpuEngine m_PagingEngine;
+    VioGpuHwQueues m_HwQueues;
     VioGpuHost3D m_Host3D;
     VioGpuScreen m_Screen;
 #endif
@@ -316,6 +322,7 @@ class VioGpuDod
     USHORT m_PersistentDispMode0Height;
 #if defined(VIOGPU3D)
     LUID m_AdapterLuid;
+    BOOLEAN m_WantsHwQueues;
 #endif
 
   public:
@@ -337,6 +344,11 @@ class VioGpuDod
     LUID GetAdapterLuid(void) const
     {
         return m_AdapterLuid;
+    }
+    // Unless HwQueues is 0 in the registry key of the adapter.
+    BOOLEAN WantsHwQueues(void) const
+    {
+        return m_WantsHwQueues;
     }
 #endif
     BOOLEAN IsPointerEnabled() const

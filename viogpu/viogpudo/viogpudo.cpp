@@ -53,6 +53,9 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
     *((UINT *)&m_Flags) = 0;
     m_MaxCursorSizeSetting = POINTER_SIZE;
+#if defined(VIOGPU3D)
+    m_WantsHwQueues = TRUE;
+#endif
     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
     RtlZeroMemory(&m_SystemDisplay, sizeof(m_SystemDisplay));
@@ -2646,6 +2649,11 @@ NTSTATUS VioGpuDod::GetRegisterInfo(void)
     }
 
     // The following keys are optional and no need to report error if them are missing
+#if defined(VIOGPU3D)
+    value = 1;
+    StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"HwQueues", &value);
+    m_WantsHwQueues = !NT_SUCCESS(StatusOptional) || value != 0;
+#endif
     value = 0;
     StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"PersistentDispMode0Width", &value);
     if (NT_SUCCESS(StatusOptional))
@@ -2692,10 +2700,12 @@ VioGpuAdapter::VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod)
 #if defined(VIOGPU3D)
     m_Engine.Init(this);
     m_PagingEngine.Init(this);
+    m_HwQueues.Init(this);
     m_Host3D.Init(this);
     m_Screen.Init(this);
-    // The engine that moves the memory stops after the other, for which it may wait.
+    // The engine that moves the memory stops after the other, and the hardware queues, for which it may wait.
     VioGpuComponent *Components[] = {&m_PagingEngine,
+                                     &m_HwQueues,
                                      &m_Engine,
                                      &m_Host3D,
                                      &m_Controller,
@@ -2960,7 +2970,8 @@ BOOLEAN VioGpuAdapter::FallAsleep(void)
         return FALSE;
     }
     ULONGLONG JobsDeadline = KeQueryInterruptTime() + VIOGPU_SLEEP_JOBS_MS * 10000ULL;
-    if (!m_Engine.WaitIdle(JobsDeadline) || !m_PagingEngine.WaitIdle(JobsDeadline))
+    if (!m_Engine.WaitIdle(JobsDeadline) || !m_HwQueues.WaitIdle(JobsDeadline) ||
+        !m_PagingEngine.WaitIdle(JobsDeadline))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("%s the host still has jobs: the device is closed\n", __FUNCTION__));
         return FALSE;

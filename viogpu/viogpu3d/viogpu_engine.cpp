@@ -482,18 +482,18 @@ void VioGpuEngine::Submit(UINT Fence,
     if (NodeOrdinal == VIOGPU_NODE_PAGING)
     {
         pJob->Barrier = InterlockedCompareExchange64(&m_pAdapter->GetEngine()->m_Queued, 0, 0);
+        pJob->HwBarrier = m_pAdapter->GetHwQueues()->GetQueuedCount();
     }
     DbgPrint(TRACE_LEVEL_WARNING,
              ("3D: %s node %u, fence %u, %u commands\n", __FUNCTION__, NodeOrdinal, Fence, pJob->RecordCount));
     Queue(pJob);
 }
 
-// The commands of a packet, NULL when it is malformed. A program wrote all of it.
-static CONST VIOGPU_COMMAND_HDR *GetCommand(_In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit)
+// A program wrote all of it.
+CONST VIOGPU_COMMAND_HDR *VioGpuEngine::GetCommand(_In_reads_bytes_opt_(Size) CONST VOID *pPrivateData, UINT Size)
 {
     CONST UINT HeaderSize = FIELD_OFFSET(VIOGPU_DMA_PRIVATE, Body);
-    CONST VIOGPU_DMA_PRIVATE *pPacket = (CONST VIOGPU_DMA_PRIVATE *)pSubmit->pDmaBufferPrivateData;
-    UINT Size = min(pSubmit->DmaBufferUmdPrivateDataSize, pSubmit->DmaBufferPrivateDataSize);
+    CONST VIOGPU_DMA_PRIVATE *pPacket = (CONST VIOGPU_DMA_PRIVATE *)pPrivateData;
     if (pPacket == NULL || Size < HeaderSize + sizeof(VIOGPU_COMMAND_HDR) || pPacket->Magic != VIOGPU_DMA_PRIV_MAGIC ||
         pPacket->BodySize < sizeof(VIOGPU_COMMAND_HDR) || pPacket->BodySize > Size - HeaderSize)
     {
@@ -525,7 +525,9 @@ NTSTATUS VioGpuEngine::SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice,
         DbgPrint(TRACE_LEVEL_FATAL, ("3D: %s fence %u lost\n", __FUNCTION__, pSubmit->SubmissionFenceId));
         return STATUS_INVALID_PARAMETER;
     }
-    CONST VIOGPU_COMMAND_HDR *pCommand = GetCommand(pSubmit);
+    CONST VIOGPU_COMMAND_HDR *pCommand =
+        GetCommand(pSubmit->pDmaBufferPrivateData,
+                   min(pSubmit->DmaBufferUmdPrivateDataSize, pSubmit->DmaBufferPrivateDataSize));
     // The context stays as it is from its creation to the end of the device, which waits for its submissions.
     pJob->ContextId = pDevice->ContextId;
     pJob->Epoch = pDevice->Epoch;
@@ -578,8 +580,9 @@ BOOLEAN VioGpuEngine::HasToWait(_In_ CONST JOB *pJob) const
     // It may copy what an earlier one makes, or take away what it uses.
     CONST VioGpuEngine *pPrograms = m_pAdapter->GetEngine();
     return !IsListEmpty(&m_Started) ||
-           (pPrograms != this && InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) <
-                                     pJob->Barrier);
+           (pPrograms != this &&
+            (InterlockedCompareExchange64((volatile LONG64 *)&pPrograms->m_Over, 0, 0) < pJob->Barrier ||
+             !m_pAdapter->GetHwQueues()->IsOver(pJob->HwBarrier)));
 }
 
 void VioGpuEngine::SetOver(_In_ CONST JOB *pJob)
@@ -588,7 +591,7 @@ void VioGpuEngine::SetOver(_In_ CONST JOB *pJob)
     VioGpuEngine *pPaging = m_pAdapter->GetPagingEngine();
     if (pPaging != this)
     {
-        KeSetEvent(&pPaging->m_Work, IO_NO_INCREMENT, FALSE);
+        pPaging->Wake();
     }
 }
 

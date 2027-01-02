@@ -85,6 +85,14 @@ static DXGKDDI_RESTARTFROMTIMEOUT VioGpu3DRestartFromTimeout;
 static DXGKDDI_COLLECTDBGINFO VioGpu3DCollectDbgInfo;
 static DXGKDDI_GET_CHILD_CONTAINER_ID VioGpu3DGetChildContainerId;
 static DXGKDDI_COLLECTDIAGNOSTICINFO VioGpu3DCollectDiagnosticInfo;
+static DXGKDDI_CREATEHWQUEUE VioGpu3DCreateHwQueue;
+static DXGKDDI_DESTROYHWQUEUE VioGpu3DDestroyHwQueue;
+static DXGKDDI_SUBMITCOMMANDTOHWQUEUE VioGpu3DSubmitCommandToHwQueue;
+static DXGKDDI_SUSPENDCONTEXT VioGpu3DSuspendContext;
+static DXGKDDI_RESUMECONTEXT VioGpu3DResumeContext;
+static DXGKDDI_PRESENTTOHWQUEUE VioGpu3DPresentToHwQueue;
+static DXGKDDI_SIGNALMONITOREDFENCE VioGpu3DSignalMonitoredFence;
+static DXGKDDI_SETSCHEDULINGLOGBUFFER VioGpu3DSetSchedulingLogBuffer;
 
 // The address of the aperture segment, which the GPU sees. No device has it: the host does not read the segment yet.
 #define APERTURE_SEGMENT_ADDRESS 0xC0000000LL
@@ -185,6 +193,15 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DCollectDbgInfo;
     InitialData.DxgkDdiGetChildContainerId = VioGpu3DGetChildContainerId;
     InitialData.DxgkDdiCollectDiagnosticInfo = VioGpu3DCollectDiagnosticInfo;
+    // Only called for the engine of the hardware queues, when there is one (VioGpuHwQueues).
+    InitialData.DxgkDdiCreateHwQueue = VioGpu3DCreateHwQueue;
+    InitialData.DxgkDdiDestroyHwQueue = VioGpu3DDestroyHwQueue;
+    InitialData.DxgkDdiSubmitCommandToHwQueue = VioGpu3DSubmitCommandToHwQueue;
+    InitialData.DxgkDdiSuspendContext = VioGpu3DSuspendContext;
+    InitialData.DxgkDdiResumeContext = VioGpu3DResumeContext;
+    InitialData.DxgkDdiPresentToHwQueue = VioGpu3DPresentToHwQueue;
+    InitialData.DxgkDdiSignalMonitoredFence = VioGpu3DSignalMonitoredFence;
+    InitialData.DxgkDdiSetSchedulingLogBuffer = VioGpu3DSetSchedulingLogBuffer;
 
     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
     if (!NT_SUCCESS(Status))
@@ -284,6 +301,15 @@ static NTSTATUS QuerySegments(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUE
     return STATUS_SUCCESS;
 }
 
+// How many engines Windows knows, from 0 on.
+static UINT GetNodeCount(_In_ CONST HANDLE hAdapter)
+{
+    PAGED_CODE();
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    return pAdapter != NULL && pAdapter->GetHwQueues()->IsOn() ? VIOGPU_HW_QUEUE_NODE + 1 : VIOGPU_ENGINES;
+}
+C_ASSERT(VIOGPU_HW_QUEUE_NODE == VIOGPU_ENGINES);
+
 // For the user-mode drivers, which find the host's protocols in it.
 static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
 {
@@ -301,14 +327,16 @@ static NTSTATUS QueryPrivate(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUER
     Info.Flags.Supports3d = pAdapter->GetHost3D()->Has3D();
     Info.Flags.HasShmem = pAdapter->GetHost3D()->GetSharedSize() != 0;
     Info.Flags.Wddm2 = 1;
+    Info.Flags.HwQueues = pAdapter->GetHwQueues()->IsOn();
     Info.Flags.Contract = VIOGPU_CONTRACT_VERSION;
     Info.SupportedCapsetIDs = pAdapter->GetHost3D()->GetCapsets();
     Info.AdapterLuid = pVioGpuDod->GetAdapterLuid();
     RtlCopyMemory(pQueryAdapterInfo->pOutputData, &Info, sizeof(Info));
     DbgPrint(TRACE_LEVEL_WARNING,
-             ("3D: %s 3D %d, protocols 0x%I64X, contract %u\n",
+             ("3D: %s 3D %d, hardware queues %d, protocols 0x%I64X, contract %u\n",
               __FUNCTION__,
               Info.Flags.Supports3d,
+              Info.Flags.HwQueues,
               Info.SupportedCapsetIDs,
               Info.Flags.Contract));
     return STATUS_SUCCESS;
@@ -377,7 +405,7 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 // One GPU, with an engine for the paging. The handle is the one Windows gave the adapter.
                 DXGK_PHYSICALADAPTERCAPS *pCaps = (DXGK_PHYSICALADAPTERCAPS *)pOutput;
                 RtlZeroMemory(pCaps, Size);
-                pCaps->NumExecutionNodes = VIOGPU_NODES;
+                pCaps->NumExecutionNodes = (USHORT)GetNodeCount(hAdapter);
                 pCaps->PagingNodeIndex = VIOGPU_NODE_PAGING;
                 pCaps->DxgkPhysicalAdapterHandle =
                     reinterpret_cast<VioGpuDod *>(hAdapter)->GetDxgkInterface()->DeviceHandle;
@@ -393,12 +421,34 @@ static NTSTATUS QueryVirtualMemory(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
                 }
                 DXGKARG_HISTORYBUFFERPRECISION *pPrecision = (DXGKARG_HISTORYBUFFERPRECISION *)pOutput;
                 RtlZeroMemory(pPrecision, Size);
-                for (UINT i = 0; i < min(Size / (UINT)sizeof(*pPrecision), (UINT)VIOGPU_NODES); i++)
+                for (UINT i = 0; i < min(Size / (UINT)sizeof(*pPrecision), GetNodeCount(hAdapter)); i++)
                 {
                     pPrecision[i].PrecisionBits = 64;
                 }
                 return STATUS_SUCCESS;
             }
+        case DXGKQAITYPE_WDDMDEVICECAPS:
+            {
+                // Before the device starts.
+                if (Size < sizeof(DXGK_WDDMDEVICECAPS))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                ((DXGK_WDDMDEVICECAPS *)pOutput)->WDDMVersion = DXGKDDI_WDDMv2_9;
+                return STATUS_SUCCESS;
+            }
+        case DXGKQAITYPE_PHYSICAL_MEMORY_CAPS:
+            {
+                // As DXGK_DRIVERCAPS::HighestAcceptableAddress.
+                if (Size < sizeof(DXGK_PHYSICAL_MEMORY_CAPS))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                ((DXGK_PHYSICAL_MEMORY_CAPS *)pOutput)->HighestVisibleAddress.QuadPart = (ULONG64)-1;
+                return STATUS_SUCCESS;
+            }
+        // Zeroes say that the colors of the monitor are those of its EDID.
+        case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         case DXGKQAITYPE_64BITONLYCAPS:
         // Clocks, temperature, fan: the host tells none. Refused, the Task Manager would show no engine at work.
@@ -457,7 +507,7 @@ static NTSTATUS APIENTRY VioGpu3DQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         // user-mode driver says which ones can replace each other (CheckDirectFlipSupport).
         pDriverCaps->SupportDirectFlip = 1;
         // The engines, and contexts (DxgkDdiCreateContext).
-        pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODES;
+        pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = GetNodeCount(hAdapter);
         pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
         // The preemption of Windows 8, which a full driver has to support. It is answered when what was submitted
         // before has ended, so no granularity is claimed. It requires the flips to be made by address, at interrupt
@@ -579,7 +629,7 @@ static VOID APIENTRY VioGpu3DSetRootPageTable(_In_ CONST HANDLE, _In_ CONST DXGK
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
 }
 
-static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
+static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE hAdapter,
                                                  UINT NodeOrdinalAndAdapterIndex,
                                                  _Out_ DXGKARG_GETNODEMETADATA *pGetNodeMetadata)
 {
@@ -587,13 +637,25 @@ static NTSTATUS APIENTRY VioGpu3DGetNodeMetadata(_In_ CONST HANDLE,
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s node 0x%X\n", __FUNCTION__, NodeOrdinalAndAdapterIndex));
 
     UINT Node = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinalAndAdapterIndex);
-    if (Node >= VIOGPU_NODES)
+    if (Node >= GetNodeCount(hAdapter))
     {
         return STATUS_INVALID_PARAMETER;
     }
-    // The name stays empty: it is for an engine of another type.
+    // The name stays empty, but for an engine of another type.
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType = Node == VIOGPU_NODE_PAGING ? DXGK_ENGINE_TYPE_COPY : DXGK_ENGINE_TYPE_3D;
+    if (Node == VIOGPU_HW_QUEUE_NODE)
+    {
+        // The same GPU as engine 0.
+        static CONST WCHAR Name[] = L"3D queues";
+        C_ASSERT(sizeof(Name) <= sizeof(pGetNodeMetadata->FriendlyName));
+        pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_OTHER;
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, Name, sizeof(Name));
+        pGetNodeMetadata->Flags.ContextSchedulingSupported = 1;
+    }
+    else
+    {
+        pGetNodeMetadata->EngineType = Node == VIOGPU_NODE_PAGING ? DXGK_ENGINE_TYPE_COPY : DXGK_ENGINE_TYPE_3D;
+    }
     pGetNodeMetadata->GpuMmuSupported = TRUE;
     return STATUS_SUCCESS;
 }
@@ -603,6 +665,13 @@ static VOID APIENTRY VioGpu3DSetStablePowerState(_In_ CONST HANDLE, _In_ CONST D
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
+}
+
+// NULL for a context without.
+static VioGpuHwQueues *GetHwQueues(_In_ CONST VIOGPU3D_CONTEXT *pContext)
+{
+    PAGED_CODE();
+    return pContext->pHwContext != NULL ? pContext->pHwContext->pQueues : NULL;
 }
 
 static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT *pCreateContext)
@@ -617,7 +686,10 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
         // No program needs physical addresses.
         return STATUS_INVALID_PARAMETER;
     }
-    if (pCreateContext->NodeOrdinal >= VIOGPU_NODES ||
+    CONST HANDLE hAdapter = reinterpret_cast<CONST VIOGPU3D_DEVICE *>(hDevice)->hAdapter;
+    BOOLEAN HasQueues = pCreateContext->NodeOrdinal == VIOGPU_HW_QUEUE_NODE;
+    if (pCreateContext->NodeOrdinal >= GetNodeCount(hAdapter) ||
+        HasQueues != (BOOLEAN)pCreateContext->Flags.HwQueueSupported || (IsSystem && HasQueues) ||
         (!IsSystem && pCreateContext->NodeOrdinal == VIOGPU_NODE_PAGING))
     {
         // The engine that moves the memory gives nothing to the host.
@@ -631,6 +703,18 @@ static NTSTATUS APIENTRY VioGpu3DCreateContext(_In_ CONST HANDLE hDevice, _Inout
     pContext->hDevice = hDevice;
     pContext->IsSystem = IsSystem;
     pContext->IsVirtual = pCreateContext->Flags.VirtualAddressing;
+    pContext->pHwContext = NULL;
+    if (HasQueues)
+    {
+        pContext->pHwContext = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter()->GetHwQueues()->CreateContext(
+            pContext,
+            pCreateContext->hContext);
+        if (pContext->pHwContext == NULL)
+        {
+            delete pContext;
+            return STATUS_NO_MEMORY;
+        }
+    }
     pCreateContext->hContext = pContext;
     // The buffers Windows makes for the context. DxgkDdiPresent goes on in another one when a page is not enough. They
     // have to be in the aperture segment, bit 0: with none, Windows 11 24H2 stops in its own code (bugcheck 0x3B) in
@@ -650,7 +734,107 @@ static NTSTATUS APIENTRY VioGpu3DDestroyContext(_In_ CONST HANDLE hContext)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
-    delete reinterpret_cast<VIOGPU3D_CONTEXT *>(hContext);
+    VIOGPU3D_CONTEXT *pContext = reinterpret_cast<VIOGPU3D_CONTEXT *>(hContext);
+    VioGpuHwQueues *pQueues = GetHwQueues(pContext);
+    if (pQueues != NULL)
+    {
+        pQueues->DestroyContext(pContext->pHwContext);
+    }
+    delete pContext;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DCreateHwQueue(_In_ CONST HANDLE hHwContext,
+                                               _Inout_ DXGKARG_CREATEHWQUEUE *pCreateHwQueue)
+{
+    PAGED_CODE();
+
+    CONST VIOGPU3D_CONTEXT *pContext = reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(hHwContext);
+    VioGpuHwQueues *pQueues = GetHwQueues(pContext);
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s flags 0x%X\n", __FUNCTION__, pCreateHwQueue->Flags.Value));
+    // Each of these takes away the submissions, or the progress fence, by which the driver works.
+    if (pQueues == NULL || pCreateHwQueue->Flags.NoKmdAccess || pCreateHwQueue->Flags.UserModeSubmission ||
+        pCreateHwQueue->Flags.NativeProgressFence)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    VIOGPU_HW_QUEUE *pQueue = pQueues->CreateQueue(pContext->pHwContext, pCreateHwQueue->hHwQueue);
+    if (pQueue == NULL)
+    {
+        return STATUS_NO_MEMORY;
+    }
+    pCreateHwQueue->hHwQueue = pQueue;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DDestroyHwQueue(_In_ CONST HANDLE hHwQueue)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s %p\n", __FUNCTION__, hHwQueue));
+    VIOGPU_HW_QUEUE *pQueue = reinterpret_cast<VIOGPU_HW_QUEUE *>(hHwQueue);
+    pQueue->pQueues->DestroyQueue(pQueue);
+    return STATUS_SUCCESS;
+}
+
+// Windows suspends the contexts of an engine with hardware queues, as before it takes memory away from their programs.
+static NTSTATUS APIENTRY VioGpu3DSuspendContext(_In_ CONST HANDLE, _In_ CONST DXGKARG_SUSPENDCONTEXT *pSuspendContext)
+{
+    PAGED_CODE();
+    CONST VIOGPU3D_CONTEXT *pContext = reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pSuspendContext->hContext);
+    VioGpuHwQueues *pQueues = GetHwQueues(pContext);
+    NTSTATUS Status = pQueues != NULL ? pQueues->Suspend(pContext->pHwContext, pSuspendContext->contextSuspendFence)
+                                      : STATUS_SUCCESS;
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s fence %I64u, status 0x%X\n", __FUNCTION__, pSuspendContext->contextSuspendFence, Status));
+    return Status;
+}
+
+static NTSTATUS APIENTRY VioGpu3DResumeContext(_In_ CONST HANDLE, _In_ CONST DXGKARG_RESUMECONTEXT *pResumeContext)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING, ("3D: %s\n", __FUNCTION__));
+    CONST VIOGPU3D_CONTEXT *pContext = reinterpret_cast<CONST VIOGPU3D_CONTEXT *>(pResumeContext->hContext);
+    VioGpuHwQueues *pQueues = GetHwQueues(pContext);
+    if (pQueues != NULL)
+    {
+        pQueues->Resume(pContext->pHwContext);
+    }
+    return STATUS_SUCCESS;
+}
+
+// The user-mode drivers present on engine 0 (VIOGPU_HW_QUEUE_NODE), but a program may still ask for it here. Only a
+// flip by address, which has nothing to write: no processor copies for these queues.
+static NTSTATUS APIENTRY VioGpu3DPresentToHwQueue(_In_ CONST HANDLE hHwQueue, _Inout_ DXGKARG_PRESENT *pPresent)
+{
+    PAGED_CODE();
+    if (!pPresent->Flags.Flip || pPresent->pDmaBuffer != NULL)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("3D: %s refused: flags 0x%X\n", __FUNCTION__, pPresent->Flags.Value));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return VioGpu3DPresent(reinterpret_cast<CONST VIOGPU_HW_QUEUE *>(hHwQueue)->pContext->pContext, pPresent);
+}
+
+// To add what signals the progress fence to a buffer that Windows made itself. The driver signals it when the
+// submission ends: there is nothing to add. Windows does not check that the function is there.
+static NTSTATUS APIENTRY VioGpu3DSignalMonitoredFence(_In_ CONST HANDLE, _Inout_ DXGKARG_SIGNALMONITOREDFENCE *)
+{
+    PAGED_CODE();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY VioGpu3DSetSchedulingLogBuffer(_In_ CONST HANDLE hAdapter,
+                                                        _In_ CONST DXGKARG_SETSCHEDULINGLOGBUFFER *pSetLog)
+{
+    PAGED_CODE();
+    DbgPrint(TRACE_LEVEL_WARNING,
+             ("3D: %s node %u, %u entries\n", __FUNCTION__, pSetLog->NodeOrdinal, pSetLog->NumberOfEntries));
+    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuDod *>(hAdapter)->GetAdapter();
+    if (pAdapter == NULL || pSetLog->NodeOrdinal != VIOGPU_HW_QUEUE_NODE)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pAdapter->GetHwQueues()->SetLog(pSetLog->LogBufferCpuVa, pSetLog->NumberOfEntries);
     return STATUS_SUCCESS;
 }
 
@@ -1145,6 +1329,7 @@ static NTSTATUS APIENTRY VioGpu3DResetFromTimeout(_In_ CONST HANDLE hAdapter)
     {
         // The programs first: the other may wait for what they do.
         pAdapter->GetEngine()->Reset();
+        pAdapter->GetHwQueues()->Reset();
         pAdapter->GetPagingEngine()->Reset();
     }
     return STATUS_SUCCESS;
@@ -1159,6 +1344,7 @@ static NTSTATUS APIENTRY VioGpu3DRestartFromTimeout(_In_ CONST HANDLE hAdapter)
     {
         pAdapter->GetPagingEngine()->Restart();
         pAdapter->GetEngine()->Restart();
+        pAdapter->GetHwQueues()->Restart();
     }
     return STATUS_SUCCESS;
 }
@@ -1279,6 +1465,12 @@ static NTSTATUS APIENTRY VioGpu3DPreemptCommand(_In_ CONST HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS APIENTRY VioGpu3DSubmitCommandToHwQueue(_In_ CONST HANDLE,
+                                                        _In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *pSubmitCommand)
+{
+    return reinterpret_cast<VIOGPU_HW_QUEUE *>(pSubmitCommand->hHwQueue)->pQueues->Submit(pSubmitCommand);
+}
+
 // Every 30 ms or so. The host does not give the clock of its GPU, and the engine runs on the processor: the clock of
 // the processor stands for both, after utmapp/viogpu-wddm.
 static NTSTATUS APIENTRY VioGpu3DCalibrateGpuClock(_In_ CONST HANDLE,
@@ -1321,7 +1513,7 @@ static NTSTATUS APIENTRY VioGpu3DGetChildContainerId(_In_ PVOID,
 
 // What the driver adds to the report that Windows makes when the screen stays black. The places are addresses of the
 // GPU. Nothing in it comes from the programs.
-#define VIOGPU_BLACK_SCREEN_VERSION 1
+#define VIOGPU_BLACK_SCREEN_VERSION 2
 struct VIOGPU_BLACK_SCREEN
 {
     UINT Version;
@@ -1333,7 +1525,9 @@ struct VIOGPU_BLACK_SCREEN
         LONG64 Queued;
         LONG64 Over;
         LONG64 LastCompletedFence;
-    } Engines[VIOGPU_NODES];
+    } Engines[VIOGPU_ENGINES];
+    UINT HwQueuesStarted;
+    UINT HwQueuesWaiting;
     struct
     {
         LONG64 Address;
@@ -1374,7 +1568,7 @@ static NTSTATUS APIENTRY VioGpu3DCollectDiagnosticInfo(_In_ CONST PDEVICE_OBJECT
             Report.Size = sizeof(Report);
             Report.SourceCount = min(pAdapter->GetController()->GetSourceCount(), (UINT)MAX_VIEWS);
             BOOLEAN IsBusy = FALSE;
-            for (UINT i = 0; i < VIOGPU_NODES; i++)
+            for (UINT i = 0; i < VIOGPU_ENGINES; i++)
             {
                 CONST VioGpuEngine *pEngine = pAdapter->GetEngine(i);
                 // In this order, or a job that ends in between would be over before it was queued.
@@ -1383,6 +1577,9 @@ static NTSTATUS APIENTRY VioGpu3DCollectDiagnosticInfo(_In_ CONST PDEVICE_OBJECT
                 Report.Engines[i].LastCompletedFence = pEngine->GetLastCompletedFence();
                 IsBusy = IsBusy || Report.Engines[i].Queued != Report.Engines[i].Over;
             }
+            Report.HwQueuesStarted = pAdapter->GetHwQueues()->GetStartedCount();
+            Report.HwQueuesWaiting = pAdapter->GetHwQueues()->GetWaitingCount();
+            IsBusy = IsBusy || Report.HwQueuesStarted != 0 || Report.HwQueuesWaiting != 0;
             BOOLEAN IsNamed = FALSE;
             BOOLEAN IsLate = FALSE;
             for (UINT i = 0; i < Report.SourceCount; i++)
@@ -1401,12 +1598,14 @@ static NTSTATUS APIENTRY VioGpu3DCollectDiagnosticInfo(_In_ CONST PDEVICE_OBJECT
                                    : "viogpu3d_primary_shown";
             RtlStringCbPrintfA(pCollect->DescriptionString,
                                sizeof(pCollect->DescriptionString),
-                               "sources_%u,_programs_%I64d/%I64d,_paging_%I64d/%I64d",
+                               "sources_%u,_programs_%I64d/%I64d,_paging_%I64d/%I64d,_queues_%u/%u",
                                Report.SourceCount,
                                Report.Engines[VIOGPU_NODE_3D].Over,
                                Report.Engines[VIOGPU_NODE_3D].Queued,
                                Report.Engines[VIOGPU_NODE_PAGING].Over,
-                               Report.Engines[VIOGPU_NODE_PAGING].Queued);
+                               Report.Engines[VIOGPU_NODE_PAGING].Queued,
+                               Report.HwQueuesStarted,
+                               Report.HwQueuesWaiting);
             if (pCollect->pBuffer != NULL && pCollect->BufferSizeIn >= sizeof(Report))
             {
                 RtlCopyMemory(pCollect->pBuffer, &Report, sizeof(Report));

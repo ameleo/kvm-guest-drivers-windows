@@ -37,12 +37,14 @@
 class VioGpuAdapter;
 class VioGpuAllocation;
 struct VIOGPU3D_DEVICE;
+struct _VIOGPU_COMMAND_HDR;
 
 // The engines that Windows knows, by number (DXGK_DRIVERCAPS::GpuEngineTopology): the one of the programs, and the one
-// that moves the memory (DXGK_PHYSICALADAPTERCAPS::PagingNodeIndex).
+// that moves the memory (DXGK_PHYSICALADAPTERCAPS::PagingNodeIndex). These two are a VioGpuEngine each. The user-mode
+// drivers know the next ones by number (VIOGPU_HW_QUEUE_NODE).
 #define VIOGPU_NODE_3D     0
 #define VIOGPU_NODE_PAGING 1
-#define VIOGPU_NODES       2
+#define VIOGPU_ENGINES     2
 
 // What is in a DMA buffer: commands one after the other, each with this in front. Another kind of work, as the one of a
 // 3D protocol, is another type, which VioGpuEngine::Execute runs.
@@ -117,7 +119,8 @@ struct VIOGPU_DMA_RECORD
 //
 // There are two, so that the programs go on while memory moves. Windows keeps a program from running before its memory
 // is there ("Residency overview"). That it waits for the programs to be done with memory before it takes it away is not
-// documented: the engine that moves the memory waits for all that the other was given before (JOB::Barrier).
+// documented: the engine that moves the memory waits for all that the other, and the hardware queues, were given before
+// (JOB::Barrier).
 //
 // The order of the ends is not documented. Each is told as the latest one (DXGKARGCB_NOTIFY_INTERRUPT_DATA), so none is
 // told before an earlier one.
@@ -142,7 +145,14 @@ class VioGpuEngine : public VioGpuComponent
     // The same for the private data of a program (VIOGPU_DMA_PRIVATE), which is checked and copied. When it is refused,
     // with the one error DxgkDdiSubmitCommandVirtual may return, the fence still counts as completed in its turn.
     NTSTATUS SubmitProgram(_In_ CONST VIOGPU3D_DEVICE *pDevice, _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit);
+    // The commands in the private data of a program, NULL when it is malformed.
+    static CONST _VIOGPU_COMMAND_HDR *GetCommand(_In_reads_bytes_opt_(Size) CONST VOID *pPrivateData, UINT Size);
     void Preempt(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand);
+    // What a job waits for has changed. At DISPATCH_LEVEL or below.
+    void Wake(void)
+    {
+        KeSetEvent(&m_Work, IO_NO_INCREMENT, FALSE);
+    }
     UINT GetLastCompletedFence(void) const
     {
         return (UINT)m_LastCompletedFence;
@@ -191,10 +201,11 @@ class VioGpuEngine : public VioGpuComponent
         UINT EngineOrdinal;
         VIOGPU_DMA_RECORD Records[VIOGPU_DMA_RECORDS];
         UINT RecordCount;
-        // One of them needs what came before to have ended, on the engine of the programs too, up to the job with this
-        // number.
+        // One of them needs what came before to have ended, on the engine of the programs and in the hardware queues
+        // too, up to the jobs with these numbers.
         BOOLEAN Waits;
         LONG64 Barrier;
+        LONG64 HwBarrier;
         // Each job of an engine has the next number.
         LONG64 Number;
         // Reset came: nothing to report, and only what a paging buffer said of places to do.

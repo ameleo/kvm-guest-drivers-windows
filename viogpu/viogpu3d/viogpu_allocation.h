@@ -237,9 +237,12 @@ struct VIOGPU3D_DEVICE
 };
 
 // A context Windows makes on a device. It is not one of the host.
+struct VIOGPU_HW_CONTEXT;
 struct VIOGPU3D_CONTEXT
 {
     HANDLE hDevice;
+    // With hardware queues, which only such a context has. NULL for the others.
+    VIOGPU_HW_CONTEXT *pHwContext;
     // Of Windows itself, as the one that draws the desktop without a user-mode driver, and not of a program.
     BOOLEAN IsSystem;
     // It works with virtual addresses: what it presents is described by DXGK_PRESENTALLOCATIONINFO.

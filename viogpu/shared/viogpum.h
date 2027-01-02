@@ -114,6 +114,15 @@ typedef struct _VIOGPU_ESCAPE
 // a user-mode driver made for the one before would no longer work, and not for an addition that the other flags tell. A
 // user-mode driver refuses to work with a version it does not know, and says so. A driver that does not say has 0.
 #define VIOGPU_CONTRACT_VERSION 2
+// The engines of viogpu3d that not every host or Windows has, each there when its flag says so. A user-mode driver
+// that does not find one uses engine 0, which is always there: it takes the same submissions, and the presents.
+//
+// HwQueues: this one only takes the contexts that are made with HwQueueSupported (D3DKMTCreateHwQueue), and engine 0
+// only the others. HwQueuePresent is never set: a program presents on a context of engine 0.
+#define VIOGPU_HW_QUEUE_NODE     2
+// VideoNode and VideoEncodeNode.
+#define VIOGPU_VIDEO_NODE        3
+#define VIOGPU_VIDEO_ENCODE_NODE 4
 typedef struct _VIOGPU_ADAPTERINFO
 {
     ULONGLONG IamVioGPU; // VIOGPU_IAM
